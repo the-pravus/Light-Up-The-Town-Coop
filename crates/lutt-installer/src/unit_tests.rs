@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::cli::{format_status_human, format_status_json, parse_args, Command};
 use crate::installer::{
     inspect_status_with_payload, install_mod_with_payload, uninstall_mod, InstallRequest,
-    InstallerError, ModInstallState, ProcessProbe, MOD_VERSION,
+    InstallerError, ModInstallState, ProcessProbe, MOD_VERSION, PREV_EDITION_BACKUP_NAME,
+    THIRDPARTY_BACKUP_NAME,
 };
-use crate::safety;
+use crate::safety::{self, detect_dll_edition_bytes, ExistingDllKind};
 use crate::sha256::{sha256_bytes, to_hex_lower};
 use crate::steam::{
     discover_game_in_steam_roots, resolve_game_root, DiscoverySource, GAME_EXE_REL, PROXY_DLL_REL,
@@ -62,14 +63,21 @@ impl ProcessProbe for MockProbe {
     }
 }
 
-fn make_fake_pe_dll(seed: u8) -> (Vec<u8>, String) {
+fn make_fake_pe_dll_with_marker(seed: u8, marker: Option<&[u8]>) -> (Vec<u8>, String) {
     let mut data = vec![seed; 70_000];
     data[0] = b'M';
     data[1] = b'Z';
     data[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
     data[0x80..0x84].copy_from_slice(b"PE\0\0");
+    if let Some(m) = marker {
+        data[0x200..0x200 + m.len()].copy_from_slice(m);
+    }
     let sha = to_hex_lower(&sha256_bytes(&data));
     (data, sha)
+}
+
+fn make_fake_pe_dll(seed: u8) -> (Vec<u8>, String) {
+    make_fake_pe_dll_with_marker(seed, Some(b"\0LUTT_MOD_EDITION=coop:1.2.0\0"))
 }
 
 fn create_mock_game(root: &Path) -> PathBuf {
@@ -126,6 +134,7 @@ fn guards_block_running_game_placeholder_and_untested_exe() {
         backup_dir: tmp.path().join("Backups"),
         disable_legacy: false,
         force_unknown_exe: true,
+        force_replace_edition: false,
     };
 
     // Placeholder DLL refused
@@ -210,6 +219,7 @@ fn full_install_backup_legacy_move_update_and_uninstall_lifecycle() {
         backup_dir: backup_dir.clone(),
         disable_legacy: true,
         force_unknown_exe: true,
+        force_replace_edition: false,
     };
     let res = install_mod_with_payload(&req, &probe, &dll_v1, &sha_v1, true).unwrap();
     assert_eq!(res.dll_sha256, sha_v1);
@@ -284,12 +294,23 @@ fn cli_argument_parsing_covers_flags_and_errors() {
         Command::Status {
             path: Some(PathBuf::from(r"C:\Game")),
             json: true,
+            verify_only: false,
+        }
+    );
+    assert_eq!(
+        parse_args(to_os(&["--verify", "--game-dir=C:\\Game", "--json"])).unwrap(),
+        Command::Status {
+            path: Some(PathBuf::from(r"C:\Game")),
+            json: true,
+            verify_only: true,
         }
     );
     assert_eq!(
         parse_args(to_os(&[
             "--install",
             "--path=C:\\Game",
+            "--dll",
+            r"C:\winhttp.dll",
             "--silent",
             "--disable-legacy",
             "--force",
@@ -300,10 +321,23 @@ fn cli_argument_parsing_covers_flags_and_errors() {
         .unwrap(),
         Command::Install {
             path: Some(PathBuf::from(r"C:\Game")),
+            dll_path: Some(PathBuf::from(r"C:\winhttp.dll")),
             silent: true,
             disable_legacy: true,
             save_dir: Some(PathBuf::from("S")),
             backup_dir: Some(PathBuf::from("B")),
+            force: true,
+        }
+    );
+    assert_eq!(
+        parse_args(to_os(&["--install", "--game-dir", r"C:\Game", "--quiet", "--force"])).unwrap(),
+        Command::Install {
+            path: Some(PathBuf::from(r"C:\Game")),
+            dll_path: None,
+            silent: true,
+            disable_legacy: false,
+            save_dir: None,
+            backup_dir: None,
             force: true,
         }
     );
@@ -320,7 +354,138 @@ fn cli_argument_parsing_covers_flags_and_errors() {
 }
 
 #[test]
-fn human_status_uses_dynamic_v1_0_0_version_string() {
+fn detects_all_existing_dll_marker_states() {
+    let (coop, _) = make_fake_pe_dll_with_marker(0x11, Some(b"\0LUTT_MOD_EDITION=coop:1.2.0\0"));
+    assert_eq!(
+        detect_dll_edition_bytes(&coop),
+        ExistingDllKind::Coop {
+            version: "1.2.0".to_string()
+        }
+    );
+
+    let (solo, _) =
+        make_fake_pe_dll_with_marker(0x22, Some(b"\0LUTT_MOD_EDITION=community_patch:1.0.0\0"));
+    assert_eq!(
+        detect_dll_edition_bytes(&solo),
+        ExistingDllKind::OtherEdition {
+            edition: "community_patch".to_string(),
+            version: "1.0.0".to_string()
+        }
+    );
+
+    let (third_party, _) = make_fake_pe_dll_with_marker(0x33, None);
+    assert_eq!(detect_dll_edition_bytes(&third_party), ExistingDllKind::ThirdParty);
+}
+
+#[test]
+fn upgrade_coop_replaces_in_place_without_backup_file() {
+    let tmp = TempDir::new("upgrade_coop");
+    let game_dir = tmp.path().join("Game");
+    create_mock_game(&game_dir);
+    let dll_path = game_dir.join(PROXY_DLL_REL);
+    let (old_dll, _) = make_fake_pe_dll_with_marker(0x10, Some(b"\0LUTT_MOD_EDITION=coop:1.1.0\0"));
+    let (new_dll, new_sha) =
+        make_fake_pe_dll_with_marker(0x20, Some(b"\0LUTT_MOD_EDITION=coop:1.2.0\0"));
+    fs::write(&dll_path, &old_dll).unwrap();
+
+    let req = InstallRequest {
+        game_dir: game_dir.clone(),
+        save_dir: tmp.path().join("Saves"),
+        backup_dir: tmp.path().join("Backups"),
+        disable_legacy: false,
+        force_unknown_exe: true,
+        force_replace_edition: false,
+    };
+    let probe = MockProbe { game_running: false, steam_running: true };
+    let res = install_mod_with_payload(&req, &probe, &new_dll, &new_sha, true).unwrap();
+    assert_eq!(
+        res.replaced_kind,
+        ExistingDllKind::Coop {
+            version: "1.1.0".to_string()
+        }
+    );
+    assert_eq!(res.dll_backup_path, None);
+    assert_eq!(fs::read(&dll_path).unwrap(), new_dll);
+
+    let un = uninstall_mod(&game_dir, &probe).unwrap();
+    assert!(un.removed);
+    assert_eq!(un.restored_from, None);
+    assert!(!dll_path.exists());
+}
+
+#[test]
+fn community_patch_requires_confirmation_backs_up_and_restores_on_uninstall() {
+    let tmp = TempDir::new("cross_ed");
+    let game_dir = tmp.path().join("Game");
+    create_mock_game(&game_dir);
+    let dll_path = game_dir.join(PROXY_DLL_REL);
+    let bak_path = dll_path.parent().unwrap().join(PREV_EDITION_BACKUP_NAME);
+    let (solo_dll, _) =
+        make_fake_pe_dll_with_marker(0x41, Some(b"\0LUTT_MOD_EDITION=community_patch:1.0.0\0"));
+    let (coop_dll, coop_sha) =
+        make_fake_pe_dll_with_marker(0x42, Some(b"\0LUTT_MOD_EDITION=coop:1.2.0\0"));
+    fs::write(&dll_path, &solo_dll).unwrap();
+
+    let probe = MockProbe { game_running: false, steam_running: false };
+    let mut req = InstallRequest {
+        game_dir: game_dir.clone(),
+        save_dir: tmp.path().join("Saves"),
+        backup_dir: tmp.path().join("Backups"),
+        disable_legacy: false,
+        force_unknown_exe: true,
+        force_replace_edition: false,
+    };
+
+    let err = install_mod_with_payload(&req, &probe, &coop_dll, &coop_sha, true).unwrap_err();
+    assert!(matches!(err, InstallerError::OtherEditionPresent { .. }));
+    assert_eq!(err.exit_code(), 5);
+    assert_eq!(fs::read(&dll_path).unwrap(), solo_dll);
+
+    req.force_replace_edition = true;
+    let res = install_mod_with_payload(&req, &probe, &coop_dll, &coop_sha, true).unwrap();
+    assert_eq!(res.dll_backup_path.as_deref(), Some(bak_path.as_path()));
+    assert_eq!(fs::read(&bak_path).unwrap(), solo_dll);
+    assert_eq!(fs::read(&dll_path).unwrap(), coop_dll);
+
+    let un = uninstall_mod(&game_dir, &probe).unwrap();
+    assert!(un.removed);
+    assert_eq!(un.restored_from.as_deref(), Some(bak_path.as_path()));
+    assert_eq!(fs::read(&dll_path).unwrap(), solo_dll);
+    assert!(!bak_path.exists());
+}
+
+#[test]
+fn third_party_dll_backs_up_and_restores_on_uninstall() {
+    let tmp = TempDir::new("thirdparty");
+    let game_dir = tmp.path().join("Game");
+    create_mock_game(&game_dir);
+    let dll_path = game_dir.join(PROXY_DLL_REL);
+    let bak_path = dll_path.parent().unwrap().join(THIRDPARTY_BACKUP_NAME);
+    let (tp_dll, _) = make_fake_pe_dll_with_marker(0x55, None);
+    let (coop_dll, coop_sha) =
+        make_fake_pe_dll_with_marker(0x56, Some(b"\0LUTT_MOD_EDITION=coop:1.2.0\0"));
+    fs::write(&dll_path, &tp_dll).unwrap();
+
+    let probe = MockProbe { game_running: false, steam_running: false };
+    let req = InstallRequest {
+        game_dir: game_dir.clone(),
+        save_dir: tmp.path().join("Saves"),
+        backup_dir: tmp.path().join("Backups"),
+        disable_legacy: false,
+        force_unknown_exe: true,
+        force_replace_edition: false,
+    };
+    let res = install_mod_with_payload(&req, &probe, &coop_dll, &coop_sha, true).unwrap();
+    assert_eq!(res.dll_backup_path.as_deref(), Some(bak_path.as_path()));
+    assert_eq!(fs::read(&bak_path).unwrap(), tp_dll);
+
+    let un = uninstall_mod(&game_dir, &probe).unwrap();
+    assert_eq!(un.restored_from.as_deref(), Some(bak_path.as_path()));
+    assert_eq!(fs::read(&dll_path).unwrap(), tp_dll);
+}
+
+#[test]
+fn human_status_uses_dynamic_v1_2_0_version_string() {
     let tmp = TempDir::new("human_ver");
     let game_dir = tmp.path().join("Game");
     create_mock_game(&game_dir);
@@ -341,7 +506,7 @@ fn human_status_uses_dynamic_v1_0_0_version_string() {
     .unwrap();
     let txt_pre = format_status_human(&st_pre);
     assert!(txt_pre.contains(&format!("LUTT-Coop-Setup v{MOD_VERSION}")), "{txt_pre}");
-    assert!(txt_pre.contains("v1.1.0"), "{txt_pre}");
+    assert!(txt_pre.contains("v1.2.0"), "{txt_pre}");
     assert!(!txt_pre.contains("0.1.0"), "stale 0.1.0 leaked: {txt_pre}");
 
     let req = InstallRequest {
@@ -350,6 +515,7 @@ fn human_status_uses_dynamic_v1_0_0_version_string() {
         backup_dir: backup_dir.clone(),
         disable_legacy: false,
         force_unknown_exe: true,
+        force_replace_edition: false,
     };
     let _ = install_mod_with_payload(&req, &probe, &dll, &sha, true).unwrap();
     let st_post = inspect_status_with_payload(

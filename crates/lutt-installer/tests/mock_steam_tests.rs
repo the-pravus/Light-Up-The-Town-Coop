@@ -59,7 +59,7 @@ fn compiled_exe_has_asinvoker_commoncontrols_manifest_and_version_cli() {
     let out = Command::new(BIN_PATH).arg("--version").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("LUTT-Coop-Setup 1.1.0"), "stdout: {stdout}");
+    assert!(stdout.contains("LUTT-Coop-Setup 1.2.0"), "stdout: {stdout}");
     assert!(stdout.contains("sha256="), "stdout: {stdout}");
 
     let help = Command::new(BIN_PATH).arg("--help").output().unwrap();
@@ -238,7 +238,7 @@ fn cli_readonly_auto_discover_status_smoke() {
     assert!(out.status.success());
     let json = String::from_utf8_lossy(&out.stdout);
     assert!(json.starts_with('{') && json.trim_end().ends_with('}'), "{json}");
-    assert!(json.contains("\"installer_version\":\"1.1.0\""), "{json}");
+    assert!(json.contains("\"installer_version\":\"1.2.0\""), "{json}");
     // If real Steam install exists on this host, verify exact stock EXE SHA-256 match.
     let real_exe = Path::new(
         r"C:\Program Files (x86)\Steam\steamapps\common\Light Up The Town\LightUpTheTown\Binaries\Win64\LightUpTheTown-Win64-Shipping.exe",
@@ -250,4 +250,105 @@ fn cli_readonly_auto_discover_status_smoke() {
             "{json}"
         );
     }
+}
+
+fn make_marked_pe(marker: &[u8], fill: u8) -> Vec<u8> {
+    let mut bytes = vec![fill; 70_000];
+    bytes[0] = b'M';
+    bytes[1] = b'Z';
+    bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+    bytes[0x200..0x200 + marker.len()].copy_from_slice(marker);
+    bytes
+}
+
+#[test]
+fn cli_cross_edition_upgrade_backup_and_restore_e2e() {
+    let tmp = TempDir::new("cli_cross_ed");
+    let game_dir = tmp.path().join("Light Up The Town");
+    let exe_path = game_dir.join(GAME_EXE_REL);
+    fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+    fs::write(&exe_path, b"MOCK_GAME_EXE").unwrap();
+
+    let save_dir = tmp.path().join("Saves");
+    let backup_dir = tmp.path().join("Backups");
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(save_dir.join("MasterSaveData.sav"), b"SOLO_SAVE").unwrap();
+
+    let solo_dll = make_marked_pe(b"\0LUTT_MOD_EDITION=community_patch:1.0.0\0", 0x31);
+    let coop_dll = make_marked_pe(b"\0LUTT_MOD_EDITION=coop:1.2.0\0", 0x32);
+    let target_dll = game_dir.join(PROXY_DLL_REL);
+    let prev_bak = target_dll.parent().unwrap().join("winhttp.dll.prev_edition.bak");
+    let ext_dll = tmp.path().join("coop_winhttp.dll");
+    fs::write(&target_dll, &solo_dll).unwrap();
+    fs::write(&ext_dll, &coop_dll).unwrap();
+
+    // Status reports other_edition with community_patch:1.0.0.
+    let st = Command::new(BIN_PATH)
+        .args(["--status", "--game-dir"])
+        .arg(&game_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let st_json = String::from_utf8_lossy(&st.stdout);
+    assert!(st_json.contains("\"installed_dll_kind\":\"other_edition\""), "{st_json}");
+    assert!(st_json.contains("\"installed_dll_edition\":\"community_patch:1.0.0\""), "{st_json}");
+
+    // Quiet install without --force refuses before overwriting (exit 4 on mock EXE, or 5 for edition guard).
+    let blocked = Command::new(BIN_PATH)
+        .args(["--install", "--quiet", "--game-dir"])
+        .arg(&game_dir)
+        .arg("--dll")
+        .arg(&ext_dll)
+        .args(["--save-dir"])
+        .arg(&save_dir)
+        .args(["--backup-dir"])
+        .arg(&backup_dir)
+        .output()
+        .unwrap();
+    assert!(
+        blocked.status.code() == Some(4) || blocked.status.code() == Some(5),
+        "unexpected exit code: {:?}",
+        blocked.status.code()
+    );
+    assert_eq!(fs::read(&target_dll).unwrap(), solo_dll);
+
+    // Install with --force backs up previous edition and replaces winhttp.dll.
+    let ok = Command::new(BIN_PATH)
+        .args(["--install", "--quiet", "--force", "--game-dir"])
+        .arg(&game_dir)
+        .arg("--dll")
+        .arg(&ext_dll)
+        .args(["--save-dir"])
+        .arg(&save_dir)
+        .args(["--backup-dir"])
+        .arg(&backup_dir)
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "stderr={}", String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(fs::read(&prev_bak).unwrap(), solo_dll);
+    assert_eq!(fs::read(&target_dll).unwrap(), coop_dll);
+
+    // Verify status now sees coop:1.2.0.
+    let st_after = Command::new(BIN_PATH)
+        .args(["--status", "--game-dir"])
+        .arg(&game_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(st_after.status.success());
+    let after_json = String::from_utf8_lossy(&st_after.stdout);
+    assert!(after_json.contains("\"installed_dll_kind\":\"coop\""), "{after_json}");
+    assert!(after_json.contains("\"installed_dll_edition\":\"coop:1.2.0\""), "{after_json}");
+
+    // Uninstall restores community_patch:1.0.0 cleanly.
+    let un = Command::new(BIN_PATH)
+        .args(["--uninstall", "--quiet", "--game-dir"])
+        .arg(&game_dir)
+        .output()
+        .unwrap();
+    assert!(un.status.success());
+    assert_eq!(fs::read(&target_dll).unwrap(), solo_dll);
+    assert!(!prev_bak.exists());
 }

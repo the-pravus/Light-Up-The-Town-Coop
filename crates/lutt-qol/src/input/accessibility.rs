@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use lutt_protocol::config::{
+use lutt_qol_schema::config::{
     AccessibilityConfig, CutsceneSkipInputMode, HoldToggleMode, SprintMode,
 };
 use lutt_ue5::{
@@ -190,7 +190,7 @@ impl AccessibilityFsm {
 
     /// Advance idle movement timer; returns `true` when `ToggleAutoStop` auto-cancels sprint.
     pub fn advance_idle(&mut self, mode: SprintMode, delta_secs: f32, is_moving: bool) -> bool {
-        let delta_secs = crate::sync::sanitize_dt(delta_secs, 10.0);
+        let delta_secs = crate::world_state::sanitize_dt(delta_secs, 10.0);
         if is_moving {
             self.move_idle_secs = 0.0;
             return false;
@@ -226,7 +226,7 @@ impl AccessibilityFsm {
     }
 
     /// Resets any latched toggle state and records a `FlushPressedKeys` trigger when closing
-    /// Pause, Co-op, or Controls Remapper modals (works around UE-203642 stuck keys).
+    /// Pause, Community Patch, or Controls Remapper modals (works around UE-203642 stuck keys).
     pub fn handle_modal_close(&mut self) -> (bool, bool) {
         let res = self.reset_on_context_change();
         self.flush_pressed_keys_calls = self.flush_pressed_keys_calls.saturating_add(1);
@@ -395,7 +395,7 @@ pub fn has_active_toggle_input() -> bool {
 }
 
 /// Invokes `APlayerController::FlushPressedKeys` and resets latched toggles whenever Pause,
-/// Co-op, or Remapper modals close so Enhanced Input actions
+/// Community Patch, or Remapper modals close so Enhanced Input actions
 /// never get stuck in `Pressed:Held` after clicking CommonUI unpause.
 pub fn flush_pressed_keys_on_modal_close(g: Option<&EngineGlobals>) -> bool {
     let (had_sprint, char_weak, fallback_g) = {
@@ -412,7 +412,7 @@ pub fn flush_pressed_keys_on_modal_close(g: Option<&EngineGlobals>) -> bool {
         }
     }
     if let Some(g_ref) = live_g {
-        unsafe { crate::ui::registry::ue_ui::flush_player_pressed_keys(g_ref) }
+        unsafe { crate::ui_core::registry::ue_ui::flush_player_pressed_keys(g_ref) }
     } else {
         true
     }
@@ -445,7 +445,7 @@ pub fn on_game_tick(delta_seconds: f32) {
         let moved = st.saw_move_this_tick;
         st.saw_move_this_tick = false;
         let mode = st.cfg.sprint_mode;
-        let dt = crate::sync::sanitize_dt(delta_seconds, 0.25);
+        let dt = crate::world_state::sanitize_dt(delta_seconds, 0.25);
         let auto_stopped = st.fsm.advance_idle(mode, dt, moved);
         if auto_stopped {
             (st.globals, Some(st.character_weak))
@@ -981,7 +981,7 @@ mod tests {
         assert_eq!(fsm.handle_throw_adjust(true, true), EventDisposition::Forward);
         assert!(fsm.has_any_active_toggle());
 
-        // Closing Pause / Co-op / Remapper triggers `handle_modal_close`, clearing every toggle
+        // Closing Pause / Community Patch / Remapper triggers `handle_modal_close`, clearing every toggle
         // and recording a `FlushPressedKeys` dispatch (`UE-203642`).
         let (had_sprint, had_aim) = fsm.handle_modal_close();
         assert!(had_sprint && had_aim);

@@ -8,9 +8,10 @@ use lutt_protocol::input_conflict::{
 use lutt_protocol::messages::*;
 use lutt_protocol::wire::*;
 use lutt_protocol::{
-    clamp_cheat_coins, clamp_move_speed_pct, hash_location_id, is_known_location,
-    is_story_cutscene_allowed, is_valid_clothing_asset_path, is_valid_decoration_class_path,
-    is_valid_decoration_style_path, Guid, ALL_CLOTHING_ITEM_PATHS, ALL_DECORATION_STYLES,
+    clamp_cheat_coins, clamp_jump_boost_pct, clamp_move_speed_pct, hash_location_id,
+    is_known_location, is_story_cutscene_allowed, is_valid_clothing_asset_path,
+    is_valid_decoration_class_path, is_valid_decoration_style_path, sanitize_bulb_rgb,
+    sanitize_bulb_spacing_cm, Guid, ALL_CLOTHING_ITEM_PATHS, ALL_DECORATION_STYLES,
     CAMPAIGN_LOCATIONS, HOST_PEER_ID, MAX_CHEAT_GRANT_COINS, MAX_MOVE_SPEED_PCT,
     MIN_MOVE_SPEED_PCT, PROTOCOL_VERSION,
 };
@@ -38,6 +39,8 @@ fn make_dec(guid: Guid, parent: Guid, style: &str) -> DecorationRecord {
         particle_positions: vec![[100.0, 200.0, 50.0], [300.0, 200.0, 50.0]],
         rendered_mesh_scale: [1.0, 1.0, 1.0],
         icicle_variant: None,
+        bulb_rgb: None,
+        bulb_spacing_cm: None,
     }
 }
 
@@ -712,7 +715,7 @@ fn session_config_sandbox_defaults_and_clamping_helpers() {
     let cfg = SessionConfig::default();
     assert!(!cfg.free_shopping);
     assert!(!cfg.unlimited_lights);
-    assert_eq!(PROTOCOL_VERSION, 2);
+    assert_eq!(PROTOCOL_VERSION, 3);
     assert_eq!(pose_flags::IS_FLYING, 1 << 6);
     assert_eq!(pose_flags::IS_FLIGHT_BOOST, 1 << 7);
     assert_eq!(pose_flags::IS_FLYING & pose_flags::IS_HIDDEN_IN_SCENE, 0);
@@ -768,6 +771,57 @@ fn session_config_sandbox_defaults_and_clamping_helpers() {
     assert_eq!(clamp_move_speed_pct(99), MIN_MOVE_SPEED_PCT);
     assert_eq!(clamp_move_speed_pct(100), 100);
     assert_eq!(clamp_move_speed_pct(150), 150);
+    assert_eq!(clamp_jump_boost_pct(50), 100);
+    assert_eq!(clamp_jump_boost_pct(125), 125);
+    assert_eq!(clamp_jump_boost_pct(999), 150);
+    assert_eq!(sanitize_bulb_rgb([-0.5, 0.5, 2.0]), Some([0.0, 0.5, 1.0]));
+    assert_eq!(sanitize_bulb_rgb([f32::NAN, 0.5, 0.5]), None);
+    assert_eq!(sanitize_bulb_spacing_cm(1.0), Some(5.0));
+    assert_eq!(sanitize_bulb_spacing_cm(25.0), Some(25.0));
+    assert_eq!(sanitize_bulb_spacing_cm(f32::INFINITY), None);
+    for m in FlightMode::ALL {
+        let q: lutt_qol_schema::config::FlightMode = m.into();
+        assert_eq!(FlightMode::from(q), m);
+    }
+    for p in TimeOfDayPreset::ALL {
+        let q: lutt_qol_schema::config::TimeOfDayPreset = p.into();
+        assert_eq!(TimeOfDayPreset::from(q), p);
+    }
+
+    let mut dag = ZoneDecDag::new("Town1");
+    let g = make_guid(42);
+    let rec = make_dec(g, Guid::ZERO, ALL_DECORATION_STYLES[0]);
+    dag.apply_edit(HOST_PEER_ID, g, &DecEditOp::Upsert { record: rec, is_throw: false })
+        .expect("upsert");
+    dag.apply_edit(
+        HOST_PEER_ID,
+        g,
+        &DecEditOp::SetBulbMeta {
+            bulb_rgb: Some([-0.2, 0.5, 1.8]),
+            bulb_spacing_cm: Some(2.0),
+        },
+    )
+    .expect("set bulb meta");
+    let stored = dag.get(&g).expect("record exists");
+    assert_eq!(stored.bulb_rgb, Some([0.0, 0.5, 1.0]));
+    assert_eq!(stored.bulb_spacing_cm, Some(5.0));
+    assert_eq!(
+        dag.apply_edit(
+            HOST_PEER_ID,
+            g,
+            &DecEditOp::SetBulbMeta {
+                bulb_rgb: Some([f32::NAN, 0.0, 0.0]),
+                bulb_spacing_cm: None,
+            },
+        ),
+        Err(DecDagError::InvalidFloat)
+    );
+    let msg = NetMessage::CheatActionReq {
+        action: CheatAction::SetJumpBoostPct(135),
+    };
+    let (_ch, wire) = encode_message(&msg).expect("encode");
+    let (_hdr, decoded) = decode_message(&wire).expect("decode");
+    assert_eq!(decoded, msg);
     assert_eq!(clamp_move_speed_pct(200), MAX_MOVE_SPEED_PCT);
     assert_eq!(clamp_move_speed_pct(u16::MAX), MAX_MOVE_SPEED_PCT);
 

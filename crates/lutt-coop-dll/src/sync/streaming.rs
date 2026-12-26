@@ -263,6 +263,7 @@ pub struct StreamingSyncManager {
     deferred_follow_target: Option<String>,
     pending_local_travel: Option<(String, bool)>,
     pending_world_entry_target: Option<String>,
+    external_travel_hold: bool,
     tut_map_lock_active: bool,
     tut_host_picked_destination: Option<String>,
     tut_map_toast_cooldown_secs: f32,
@@ -313,6 +314,7 @@ impl Default for StreamingSyncManager {
             deferred_follow_target: None,
             pending_local_travel: None,
             pending_world_entry_target: None,
+            external_travel_hold: false,
             tut_map_lock_active: false,
             tut_host_picked_destination: None,
             tut_map_toast_cooldown_secs: 0.0,
@@ -434,6 +436,16 @@ impl StreamingSyncManager {
         self.pending_local_travel = None;
     }
 
+    /// Externally defers `ChangeLevelEvent` / fast-travel (e.g. while a cross-zone fallback
+    /// lighting sublevel unloads cleanly before zone transition).
+    pub fn set_external_travel_hold(&mut self, hold: bool) {
+        self.external_travel_hold = hold;
+    }
+
+    pub fn is_external_travel_hold(&self) -> bool {
+        self.external_travel_hold
+    }
+
     fn effective_reported_load_state(&self) -> PeerLoadState {
         if self.has_pending_redirect() {
             PeerLoadState::Loading
@@ -447,6 +459,9 @@ impl StreamingSyncManager {
     /// - From any playable zone, requires `Settled`, `post_load_hud_grace_secs <= 0.0`, no active
     ///   loading overlay/movie/camera fade, and an idle `BP_LevelStreamingManager_C`.
     pub fn is_ready_for_travel(&mut self, g: Option<&EngineGlobals>) -> bool {
+        if self.external_travel_hold {
+            return false;
+        }
         if !is_playable_zone(&self.local_location_id) {
             return true;
         }

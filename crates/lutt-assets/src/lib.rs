@@ -7,10 +7,12 @@
 mod diagram_hotspots;
 mod diagrams;
 mod glyphs;
+mod icons;
 mod inflate;
 mod palette;
 mod png_codec;
 mod raster;
+mod reticles;
 mod vector_font;
 
 /// Asset pack schema version.
@@ -20,11 +22,13 @@ pub use diagrams::{
     diagram, glow_mask_png, menu_night_sky_bg_png, DiagramAsset, DiagramPlatform, HotspotSpec,
 };
 pub use glyphs::{all_glyphs, glyph_png, GlyphAsset, GlyphPack};
+pub use icons::{all_icons, icon_png, UiIconAsset};
 pub use palette::{
     ActionCategory, COLOR_CONFLICT_CORAL, COLOR_LISTEN_AMBER, COLOR_SUCCESS_MINT,
 };
 pub use png_codec::decode_png_rgba;
 pub use raster::{compose_movement_cluster_png, compose_single_keycap_png};
+pub use reticles::{all_reticles, reticle_png, ReticleAsset};
 
 #[cfg(test)]
 mod tests {
@@ -152,8 +156,8 @@ mod tests {
     fn menu_night_sky_backdrop_decodes_with_aa_rounded_corners() {
         let (w, h, rgba) =
             decode_png_rgba(menu_night_sky_bg_png()).expect("menu_night_sky_bg PNG must decode");
-        assert_eq!((w, h), (3840, 2160));
-        assert_eq!(rgba.len(), 3840 * 2160 * 4);
+        assert_eq!((w, h), (1600, 900));
+        assert_eq!(rgba.len(), 1600 * 900 * 4);
         // >=2px alpha=0 perimeter prevents TA_Wrap bilinear edge bleed at fractional DPI
         let (wu, hu) = (w as usize, h as usize);
         for y in 0..hu {
@@ -164,12 +168,12 @@ mod tests {
                 }
             }
         }
-        // Outer rounded corners (58px radius) transparent; center sky opaque dark winter night indigo
-        assert_eq!(rgba[(10 * wu + 10) * 4 + 3], 0, "top-left rounded corner must be transparent");
-        assert_eq!(rgba[(10 * wu + (wu - 11)) * 4 + 3], 0, "top-right rounded corner must be transparent");
-        assert_eq!(rgba[((hu - 11) * wu + 10) * 4 + 3], 0, "bottom-left rounded corner must be transparent");
-        assert_eq!(rgba[((hu - 11) * wu + (wu - 11)) * 4 + 3], 0, "bottom-right rounded corner must be transparent");
-        let center = (1080 * wu + 1920) * 4;
+        // Outer rounded corners (~24px radius + 2px transparent pad) transparent; center sky opaque dark winter night indigo
+        assert_eq!(rgba[(6 * wu + 6) * 4 + 3], 0, "top-left rounded corner must be transparent");
+        assert_eq!(rgba[(6 * wu + (wu - 7)) * 4 + 3], 0, "top-right rounded corner must be transparent");
+        assert_eq!(rgba[((hu - 7) * wu + 6) * 4 + 3], 0, "bottom-left rounded corner must be transparent");
+        assert_eq!(rgba[((hu - 7) * wu + (wu - 7)) * 4 + 3], 0, "bottom-right rounded corner must be transparent");
+        let center = (450 * wu + 800) * 4;
         assert_eq!(rgba[center + 3], 255, "center sky must be opaque");
         assert!(rgba[center] < 45 && rgba[center + 1] < 55 && rgba[center + 2] < 75);
     }
@@ -417,5 +421,131 @@ mod tests {
             }
             let _ = inflate::zlib_decompress(&raw, 4096);
         }
+    }
+
+    #[test]
+    fn all_embedded_reticles_decode_with_snow_contrast_and_clear_border() {
+        let reticles = all_reticles();
+        assert_eq!(reticles.len(), 6);
+        let expected = [
+            "reticle_ring_outline",
+            "reticle_dot_halo",
+            "reticle_crosshair_cozy",
+            "reticle_diamond",
+            "reticle_star_pip",
+            "reticle_bracket",
+        ];
+        for id in expected {
+            assert!(reticle_png(id).is_some(), "missing reticle {id}");
+        }
+        assert!(reticle_png("reticle_unknown").is_none());
+
+        for r in reticles {
+            assert_eq!((r.width, r.height), (128, 128));
+            assert!(!r.label.is_empty());
+            assert_eq!(reticle_png(r.id), Some(r.png_bytes));
+            let (w, h, rgba) = decode_png_rgba(r.png_bytes).expect("reticle PNG must decode");
+            assert_eq!((w, h), (128, 128));
+            assert_eq!(rgba.len(), 128 * 128 * 4);
+
+            let mut has_white_core = false;
+            let mut has_dark_halo = false;
+            for y in 0..128usize {
+                for x in 0..128usize {
+                    let i = (y * 128 + x) * 4;
+                    let (rv, gv, bv, av) = (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
+                    if x < 8 || x >= 120 || y < 8 || y >= 120 {
+                        assert_eq!(av, 0, "reticle {} border ({x},{y}) not transparent", r.id);
+                    }
+                    if av == 255 && rv >= 240 && gv >= 240 && bv >= 240 {
+                        has_white_core = true;
+                    }
+                    if av >= 180 && rv <= 30 && gv <= 35 && bv <= 50 {
+                        has_dark_halo = true;
+                    }
+                }
+            }
+            assert!(has_white_core, "reticle {} missing bright white core pixel", r.id);
+            assert!(has_dark_halo, "reticle {} missing dark midnight halo pixel", r.id);
+        }
+    }
+
+    #[test]
+    fn all_embedded_icons_decode_with_clear_border_and_white_glyphs() {
+        let icons = all_icons();
+        assert_eq!(icons.len(), 10);
+        let expected = [
+            "icon_display_perf",
+            "icon_laptop_upscale",
+            "icon_visuals_audio",
+            "icon_deco_saves",
+            "icon_fixes_shield",
+            "icon_creative_star",
+            "icon_star_fav",
+            "icon_search",
+            "icon_backup_clock",
+            "icon_lock_safe",
+        ];
+        for id in expected {
+            assert!(icon_png(id).is_some(), "missing icon {id}");
+        }
+        assert!(icon_png("icon_unknown").is_none());
+
+        for ic in icons {
+            assert_eq!((ic.width, ic.height), (64, 64));
+            assert!(!ic.label.is_empty());
+            assert_eq!(icon_png(ic.id), Some(ic.png_bytes));
+            let (w, h, rgba) = decode_png_rgba(ic.png_bytes).expect("icon PNG must decode");
+            assert_eq!((w, h), (64, 64));
+            assert_eq!(rgba.len(), 64 * 64 * 4);
+
+            let mut has_opaque_white = false;
+            let mut has_transparent = false;
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    let i = (y * 64 + x) * 4;
+                    let (rv, gv, bv, av) = (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
+                    if x < 4 || x >= 60 || y < 4 || y >= 60 {
+                        assert_eq!(av, 0, "icon {} border ({x},{y}) not transparent", ic.id);
+                    }
+                    if av == 0 {
+                        has_transparent = true;
+                    }
+                    if av == 255 && rv >= 240 && gv >= 240 && bv >= 240 {
+                        has_opaque_white = true;
+                    }
+                }
+            }
+            assert!(has_opaque_white, "icon {} missing opaque white glyph pixels", ic.id);
+            assert!(has_transparent, "icon {} missing transparent background pixels", ic.id);
+        }
+    }
+
+    #[test]
+    fn embedded_asset_size_budgets_respected() {
+        assert!(
+            menu_night_sky_bg_png().len() <= 2_200_000,
+            "menu_night_sky_bg.png exceeded 2.2 MB: {}",
+            menu_night_sky_bg_png().len()
+        );
+        let diagrams_bytes: usize = [
+            DiagramPlatform::KbmAnsi,
+            DiagramPlatform::XboxSeries,
+            DiagramPlatform::Ps5DualSense,
+            DiagramPlatform::SwitchPro,
+        ]
+        .iter()
+        .map(|&p| diagram(p).png_bytes.len())
+        .sum();
+        assert!(
+            diagrams_bytes <= 3_800_000,
+            "diagram PNGs exceeded 3.8 MB total: {diagrams_bytes}"
+        );
+        let ui_delta: usize = all_reticles().iter().map(|r| r.png_bytes.len()).sum::<usize>()
+            + all_icons().iter().map(|i| i.png_bytes.len()).sum::<usize>();
+        assert!(
+            ui_delta <= 180 * 1024,
+            "new reticles+icons exceeded 180 KB delta: {ui_delta}"
+        );
     }
 }

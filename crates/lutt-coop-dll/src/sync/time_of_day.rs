@@ -39,6 +39,14 @@ pub enum LightingSwapCommand {
     FinishSyncLoadedLevels(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TravelPrepStatus {
+    Ready,
+    Unloading(Vec<String>),
+    WaitingUnload,
+    TimedOut,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwapPhase {
     Idle,
@@ -186,7 +194,8 @@ pub fn resolve_target_lighting_level(
             "Lighting_DowntownEvening",
         ],
         TimeOfDayPreset::Night => &[
-            "Lighting_SchoolNight",
+            "Lighting_Suburb03Night",
+            "Lighting_ApartmentNight",
             "Lighting_Suburb01Night",
             "Lighting_DowntownNight",
         ],
@@ -226,6 +235,9 @@ pub struct TimeOfDaySyncManager {
     pending_sync_loaded_levels: bool,
     needs_reconcile: bool,
     restore_auto_after_leave: bool,
+    travel_suspended: bool,
+    pre_travel_unload_requested: bool,
+    pre_travel_elapsed_secs: f32,
     rescan_cooldown_secs: f32,
     used_cross_zone_fallback: bool,
     swaps_started: u64,
@@ -250,6 +262,9 @@ impl Default for TimeOfDaySyncManager {
             pending_sync_loaded_levels: false,
             needs_reconcile: false,
             restore_auto_after_leave: false,
+            travel_suspended: false,
+            pre_travel_unload_requested: false,
+            pre_travel_elapsed_secs: 0.0,
             rescan_cooldown_secs: 0.0,
             used_cross_zone_fallback: false,
             swaps_started: 0,
@@ -291,6 +306,172 @@ impl TimeOfDaySyncManager {
 
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Suspends or resumes Time of Day streaming while a level travel is pending or in-flight.
+    pub fn set_travel_suspended(&mut self, suspended: bool) {
+        if self.travel_suspended != suspended {
+            self.travel_suspended = suspended;
+            if suspended && self.phase != SwapPhase::Idle {
+                self.phase = SwapPhase::Idle;
+                self.phase_elapsed_secs = 0.0;
+                self.pending_sync_loaded_levels = false;
+                self.needs_reconcile = true;
+            }
+        }
+    }
+
+    pub fn is_travel_suspended(&self) -> bool {
+        self.travel_suspended
+    }
+
+    /// Returns `true` if a cross-zone fallback lighting sublevel (e.g. `Lighting_SchoolNight`
+    /// inside `TutHome`) is active or loaded and must unload cleanly before `ChangeLevelEvent`.
+    pub fn needs_pre_travel_unload(&self) -> bool {
+        if self.used_cross_zone_fallback {
+            return true;
+        }
+        if is_playable_zone(&self.active_zone) {
+            return self
+                .loaded_lighting_levels
+                .iter()
+                .any(|lvl| !matches_zone_prefix(&self.active_zone, lvl));
+        }
+        false
+    }
+
+    /// Non-blocking state-machine step preparing active cross-zone fallback lighting sublevels
+    /// for teardown prior to invoking `ChangeLevelEvent` / `OpenLevel`.
+    pub fn step_prepare_for_travel(
+        &mut self,
+        entries: &[LiveLightingEntry],
+        dt: f32,
+    ) -> TravelPrepStatus {
+        let active_zone = self.active_zone.clone();
+        let fallback_names: Vec<String> = entries
+            .iter()
+            .filter(|e| {
+                is_lighting_sublevel_name(&e.name)
+                    && (e.is_loaded || e.is_visible || e.should_be_loaded || e.is_pending)
+                    && (self.used_cross_zone_fallback
+                        || (is_playable_zone(&active_zone)
+                            && !matches_zone_prefix(&active_zone, &e.name)))
+            })
+            .map(|e| e.name.clone())
+            .collect();
+
+        if fallback_names.is_empty() {
+            self.used_cross_zone_fallback = false;
+            self.pre_travel_unload_requested = false;
+            self.pre_travel_elapsed_secs = 0.0;
+            self.phase = SwapPhase::Idle;
+            self.phase_elapsed_secs = 0.0;
+            self.pending_sync_loaded_levels = false;
+            if is_playable_zone(&active_zone) {
+                self.loaded_lighting_levels
+                    .retain(|lvl| matches_zone_prefix(&active_zone, lvl));
+                if self
+                    .active_lighting_level
+                    .as_deref()
+                    .is_some_and(|lvl| !matches_zone_prefix(&active_zone, lvl))
+                {
+                    self.active_lighting_level = None;
+                }
+            } else {
+                self.loaded_lighting_levels.clear();
+                self.active_lighting_level = None;
+            }
+            self.needs_reconcile = true;
+            return TravelPrepStatus::Ready;
+        }
+
+        if !self.pre_travel_unload_requested {
+            self.pre_travel_unload_requested = true;
+            self.pre_travel_elapsed_secs = 0.0;
+            self.phase = SwapPhase::Unloading;
+            self.phase_elapsed_secs = 0.0;
+            return TravelPrepStatus::Unloading(fallback_names);
+        }
+
+        self.pre_travel_elapsed_secs += dt.max(0.0);
+        if self.pre_travel_elapsed_secs >= SWAP_TIMEOUT_SECS {
+            self.swaps_timed_out = self.swaps_timed_out.saturating_add(1);
+            self.used_cross_zone_fallback = false;
+            self.pre_travel_unload_requested = false;
+            self.pre_travel_elapsed_secs = 0.0;
+            self.phase = SwapPhase::Idle;
+            self.phase_elapsed_secs = 0.0;
+            self.pending_sync_loaded_levels = false;
+            self.loaded_lighting_levels.clear();
+            self.active_lighting_level = None;
+            self.needs_reconcile = true;
+            return TravelPrepStatus::TimedOut;
+        }
+
+        let any_still_wanted = entries.iter().any(|e| {
+            fallback_names.iter().any(|x| x.eq_ignore_ascii_case(&e.name)) && e.should_be_loaded
+        });
+        if any_still_wanted {
+            TravelPrepStatus::Unloading(fallback_names)
+        } else {
+            TravelPrepStatus::WaitingUnload
+        }
+    }
+
+    /// Game-thread pre-travel hook: suspends ToD swaps and cleanly unloads any cross-zone
+    /// fallback lighting sublevel (restoring hidden meshes first) before returning `true`.
+    pub fn prepare_for_travel_tick(&mut self, g: Option<&EngineGlobals>, dt: f32) -> bool {
+        self.set_travel_suspended(true);
+        if !self.needs_pre_travel_unload() && !self.pre_travel_unload_requested {
+            return true;
+        }
+        let Some(g) = g else {
+            self.used_cross_zone_fallback = false;
+            self.pre_travel_unload_requested = false;
+            self.pre_travel_elapsed_secs = 0.0;
+            return true;
+        };
+        let live = unsafe { collect_live_lighting_entries_ue(g) };
+        let entries: Vec<LiveLightingEntry> = live.iter().map(|(e, _)| e.clone()).collect();
+        match self.step_prepare_for_travel(&entries, dt) {
+            TravelPrepStatus::Ready => {
+                unsafe { sync_streaming_manager_loaded_levels_ue(g) };
+                logger::info(
+                    "TIME_OF_DAY",
+                    &format!("pre_travel_fallback_cleared zone={}", self.active_zone),
+                );
+                true
+            }
+            TravelPrepStatus::Unloading(names) => {
+                for nm in &names {
+                    if let Some((_, objs)) =
+                        live.iter().find(|(e, _)| e.name.eq_ignore_ascii_case(nm))
+                    {
+                        for &obj in objs {
+                            unsafe {
+                                restore_cross_zone_lighting_meshes_ue(g, obj);
+                                set_level_streaming_active_ue(g, obj, false);
+                            }
+                        }
+                    }
+                }
+                unsafe { sync_streaming_manager_loaded_levels_ue(g) };
+                logger::info(
+                    "TIME_OF_DAY",
+                    &format!("pre_travel_unload zone={} levels={names:?}", self.active_zone),
+                );
+                false
+            }
+            TravelPrepStatus::WaitingUnload => false,
+            TravelPrepStatus::TimedOut => {
+                unsafe { sync_streaming_manager_loaded_levels_ue(g) };
+                logger::warn(
+                    "TIME_OF_DAY",
+                    &format!("pre_travel_unload_timeout zone={}", self.active_zone),
+                );
+                true
+            }
+        }
     }
 
     pub fn snapshot(&self) -> TimeOfDaySyncSnapshot {
@@ -501,6 +682,15 @@ impl TimeOfDaySyncManager {
         in_session: bool,
     ) {
         if !in_session && !self.restore_auto_after_leave {
+            return;
+        }
+        if self.travel_suspended {
+            if self.phase != SwapPhase::Idle {
+                self.phase = SwapPhase::Idle;
+                self.phase_elapsed_secs = 0.0;
+                self.pending_sync_loaded_levels = false;
+                self.needs_reconcile = true;
+            }
             return;
         }
         if !zone_settled || !is_playable_zone(zone_id) {
@@ -864,7 +1054,11 @@ unsafe fn sync_streaming_manager_loaded_levels_ue(g: &EngineGlobals) {
 /// the loaded lighting sublevel so distant background trees never float in another neighborhood,
 /// while keeping `DirectionalLight`, `SkyLight`, `SkyAtmosphere`, `ExponentialHeightFog`,
 /// `PostProcessVolume`, `BP_Sky_Sphere_C`, and `BP_WeatherFollower_C` 100% active.
-unsafe fn hide_cross_zone_lighting_meshes_ue(g: &EngineGlobals, ls_obj: *mut UObject) {
+unsafe fn set_cross_zone_lighting_meshes_hidden_ue(
+    g: &EngineGlobals,
+    ls_obj: *mut UObject,
+    hide: bool,
+) {
     let Some(lvl_fn) = ue_ui::find_fn_on_obj(g, ls_obj, "GetLoadedLevel") else {
         return;
     };
@@ -878,7 +1072,7 @@ unsafe fn hide_cross_zone_lighting_meshes_ue(g: &EngineGlobals, ls_obj: *mut UOb
     if lvl.is_null() {
         return;
     }
-    let mut hidden = 0usize;
+    let mut touched = 0usize;
     with_mod_call_guard(|| {
         for cls in ["StaticMeshActor", "InstancedFoliageActor"] {
             for actor in ue_ui::find_live_objects_by_class(g, cls) {
@@ -887,24 +1081,34 @@ unsafe fn hide_cross_zone_lighting_meshes_ue(g: &EngineGlobals, ls_obj: *mut UOb
                 }
                 if let Some(col_fn) = ue_ui::find_fn_on_obj(g, actor, "SetActorEnableCollision") {
                     let mut cp = ue_ui::DynParams::new();
-                    let _ = cp.write_bool(g, col_fn, "bNewActorEnableCollision", false);
+                    let _ = cp.write_bool(g, col_fn, "bNewActorEnableCollision", !hide);
                     let _ = cp.call(g, actor, col_fn);
                 }
                 if let Some(hide_fn) = ue_ui::find_fn_on_obj(g, actor, "SetActorHiddenInGame") {
                     let mut hp = ue_ui::DynParams::new();
-                    let _ = hp.write_bool(g, hide_fn, "bNewHidden", true);
+                    let _ = hp.write_bool(g, hide_fn, "bNewHidden", hide);
                     let _ = hp.call(g, actor, hide_fn);
                 }
-                hidden += 1;
+                touched += 1;
             }
         }
     });
-    if hidden > 0 {
-        logger::info(
-            "TIME_OF_DAY",
-            &format!("cross_zone_hidden_meshes count={hidden}"),
-        );
+    if touched > 0 {
+        let label = if hide {
+            "cross_zone_hidden_meshes"
+        } else {
+            "cross_zone_restored_meshes"
+        };
+        logger::info("TIME_OF_DAY", &format!("{label} count={touched}"));
     }
+}
+
+unsafe fn hide_cross_zone_lighting_meshes_ue(g: &EngineGlobals, ls_obj: *mut UObject) {
+    set_cross_zone_lighting_meshes_hidden_ue(g, ls_obj, true);
+}
+
+unsafe fn restore_cross_zone_lighting_meshes_ue(g: &EngineGlobals, ls_obj: *mut UObject) {
+    set_cross_zone_lighting_meshes_hidden_ue(g, ls_obj, false);
 }
 
 /// Live UE diagnostic dump for `coop_inspect_ue(target="lighting_sublevels")`.

@@ -11,8 +11,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use lutt_protocol::config::{ControlsConfig, LookConfig};
-use lutt_protocol::input_conflict::{
+use lutt_qol_schema::config::{ControlsConfig, LookConfig};
+use lutt_qol_schema::input_conflict::{
     resolve_look_invert_negate, ActionSlot, DeviceSlot, ImcContext, InputConflictSolver,
 };
 use lutt_ue5::{
@@ -25,7 +25,7 @@ use lutt_ue5::{
 };
 
 use crate::input::config::{effective_ui_confirm_cancel_gamepad, ACTION_CATALOG};
-use crate::logger;
+use crate::runtime::logger;
 
 /// Minimum ticks to defer `RequestRebuildControlMappings` on mid-world hot-swap / layer reapply
 /// so rapid bursts coalesce cleanly without dropping rebuilds.
@@ -242,7 +242,7 @@ pub fn has_pending_deferred_rebuild() -> bool {
 /// # Safety
 /// Must run on the UE game thread after `lutt_ue5::is_engine_ready(g)`.
 pub unsafe fn tick_deferred_rebuild(g: &EngineGlobals) -> u64 {
-    if crate::sync::is_local_loading_screen() {
+    if crate::world_state::is_local_loading_screen() {
         return 0;
     }
     let keys_held = are_gameplay_keys_held();
@@ -424,7 +424,7 @@ pub unsafe fn sync_all_imcs(
             let applies_here = entry.imc == imc_kind
                 || (imc_kind == ImcContext::PhotoMode
                     && entry.imc == ImcContext::HolidayDefault
-                    && lutt_protocol::input_conflict::AUTO_LINKED_GAMEPLAY_PHOTO_ACTIONS
+                    && lutt_qol_schema::input_conflict::AUTO_LINKED_GAMEPLAY_PHOTO_ACTIONS
                         .contains(&entry.action));
             if !applies_here {
                 continue;
@@ -546,7 +546,7 @@ pub unsafe fn sync_all_imcs(
 
     let mut deferred_now = false;
     let rebuilt = if imcs_found > 0 {
-        let in_world = crate::sync::is_in_playable_world();
+        let in_world = crate::world_state::is_in_playable_world();
         let keys_held = are_gameplay_keys_held();
         let run_now = lock_state()
             .lock()

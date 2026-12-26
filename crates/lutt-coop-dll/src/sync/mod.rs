@@ -44,7 +44,9 @@ use lutt_protocol::messages::{
     OutfitSlot, PeerLoadState, PurchaseKind, TimeOfDayPreset, TravelMode, TutBarnStageKind,
     UserAdjustmentType,
 };
-use lutt_protocol::{clamp_move_speed_pct, Guid, PeerId, HOST_PEER_ID, MIN_MOVE_SPEED_PCT};
+use lutt_protocol::{
+    clamp_jump_boost_pct, clamp_move_speed_pct, Guid, PeerId, HOST_PEER_ID, MIN_MOVE_SPEED_PCT,
+};
 use lutt_ue5::{fname_from_str, EFindName, EngineGlobals, UObject};
 use serde::Serialize;
 
@@ -59,8 +61,22 @@ use crate::sync::time_of_day::{TimeOfDaySyncManager, TimeOfDaySyncSnapshot};
 static GAMEPLAY_GLOBALS: OnceLock<&'static EngineGlobals> = OnceLock::new();
 static GAMEPLAY_STATE: OnceLock<Mutex<GameplaySyncState>> = OnceLock::new();
 static GAMEPLAY_IN_SESSION: AtomicBool = AtomicBool::new(false);
+static LOCAL_IS_HOST_OR_MOD: AtomicBool = AtomicBool::new(true);
 static HAS_ACTIVE_PROXIES: AtomicBool = AtomicBool::new(false);
 static LOCAL_LOADING_SCREEN: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free check indicating whether a co-op session is currently active.
+#[inline]
+pub fn is_in_session_fast() -> bool {
+    GAMEPLAY_IN_SESSION.load(Ordering::Acquire)
+}
+
+/// Lock-free check indicating whether the local peer has session authority
+/// (`true` when solo/out-of-session, or when Host or Moderator in-session).
+#[inline]
+pub fn is_host_or_mod_fast() -> bool {
+    !GAMEPLAY_IN_SESSION.load(Ordering::Acquire) || LOCAL_IS_HOST_OR_MOD.load(Ordering::Acquire)
+}
 
 /// Fast lock-free check used by UI ProcessEvent hooks to avoid spawning cutscene vote overlays
 /// while a level transition / loading screen is active.
@@ -530,6 +546,11 @@ pub fn sync_session_state(
     out_msgs: &mut Vec<(Option<PeerId>, NetMessage)>,
 ) -> bool {
     GAMEPLAY_IN_SESSION.store(in_session, Ordering::Release);
+    if !in_session || is_host {
+        LOCAL_IS_HOST_OR_MOD.store(true, Ordering::Release);
+    } else {
+        LOCAL_IS_HOST_OR_MOD.store(false, Ordering::Release);
+    }
     let Ok(mut st) = gameplay_state_lock().lock() else {
         return false;
     };
@@ -641,6 +662,18 @@ pub fn sync_sandbox_config(
     }
 }
 
+/// Routes a `QolDecoOp` through `DecorationSyncManager` (`ZoneDecDag` / `DecEditReq`).
+pub fn submit_qol_deco_op(op: &lutt_qol::bridge::QolDecoOp) -> Result<(), String> {
+    let g = GAMEPLAY_GLOBALS.get().copied();
+    let mut st = gameplay_state_lock()
+        .lock()
+        .map_err(|_| "gameplay state mutex poisoned".to_string())?;
+    let mut out_msgs = Vec::new();
+    let res = st.decorations.submit_qol_deco_op(g, op, &mut out_msgs);
+    st.pending_out_msgs.extend(out_msgs);
+    res
+}
+
 /// Replaces the authorized moderator peer set synced from Host (`AdminPermissionsSync`).
 pub fn sync_admin_peers(admin_peers: &[PeerId]) {
     if let Ok(mut st) = gameplay_state_lock().lock() {
@@ -649,6 +682,8 @@ pub fn sync_admin_peers(admin_peers: &[PeerId]) {
             .copied()
             .filter(|&pid| pid != HOST_PEER_ID)
             .collect();
+        let has_auth = !st.in_session || st.is_host || st.admin_peers.contains(&st.local_peer_id);
+        LOCAL_IS_HOST_OR_MOD.store(has_auth, Ordering::Release);
     }
 }
 
@@ -833,6 +868,18 @@ fn execute_sandbox_cheat_locked(
                 move_speed_pct: Some(clamped),
                 ..Default::default()
             }))
+        }
+        CheatAction::SetJumpBoostPct(pct) => {
+            let clamped = clamp_jump_boost_pct(pct);
+            let _ = lutt_qol::config_store::update_creative(|c| {
+                c.solo_jump_boost_pct = clamped;
+            });
+            st.executed_cheat_reqs = st.executed_cheat_reqs.saturating_add(1);
+            out_toasts.push((
+                format!("{actor} set Jump Boost to {clamped}%!"),
+                "info",
+            ));
+            Ok(None)
         }
         CheatAction::SetTimeOfDay(preset) => {
             st.time_of_day.set_desired_preset(preset);
@@ -1361,10 +1408,12 @@ pub fn tick_gameplay(
     out_msgs.extend(st.pending_out_msgs.drain(..));
     out_toasts.extend(st.pending_toasts.drain(..));
 
-    // 1. Pre-despawn live remote proxies BEFORE `streaming.tick` can invoke `ChangeLevelEvent`
-    //    for any pending deferred/FollowHost travel, then tick streaming.
+    // 1. Pre-despawn live remote proxies & unload any cross-zone fallback lighting sublevel
+    //    (e.g. `Lighting_SchoolNight` inside `TutHome`) BEFORE `streaming.tick` can invoke
+    //    `ChangeLevelEvent` for any pending deferred/FollowHost travel.
     let in_cutscene = st.cinematics.should_hide_proxies();
-    if st.streaming.has_pending_travel() {
+    let has_travel_intent = st.streaming.has_pending_travel() || st.pending_summon_warp.is_some();
+    if has_travel_intent {
         let cur_loc = st.streaming.local_location_id().to_string();
         st.proxies.set_local_zone_state(
             &cur_loc,
@@ -1373,6 +1422,11 @@ pub fn tick_gameplay(
             st.outfits.is_wardrobe_open(),
             g,
         );
+        let tod_ready = st.time_of_day.prepare_for_travel_tick(g, dt);
+        st.streaming.set_external_travel_hold(!tod_ready);
+    } else {
+        st.streaming
+            .set_external_travel_hold(st.time_of_day.needs_pre_travel_unload());
     }
     let proxy_ptrs = g
         .map(|gg| st.proxies.registered_proxy_actor_ptrs(gg))
@@ -1521,7 +1575,12 @@ pub fn tick_gameplay(
         }
     }
 
-    // Reconcile Host/Mod synced Time of Day lighting sublevels (also restores Auto on leave).
+    // Reconcile Host/Mod synced Time of Day lighting sublevels (also restores Auto on leave),
+    // suspended whenever a level travel is pending or in-flight so fallback sublevels never
+    // re-stream mid-transition.
+    let travel_in_flight =
+        st.streaming.has_pending_travel() || st.pending_summon_warp.is_some() || !proxies_settled;
+    st.time_of_day.set_travel_suspended(travel_in_flight);
     st.time_of_day
         .tick(g, dt, &loc, proxies_settled, st.in_session);
 
@@ -1535,12 +1594,15 @@ pub fn tick_gameplay(
     // If Host departs a zone while a synced cutscene is still active (e.g. `TutHome` auto-intro
     // `LS_01a_ArrivingHome`), broadcast `CutsceneEnded` before clearing local cutscene state so
     // Guests in `FollowHost` mode are never stranded watching an orphaned cutscene in the old zone.
-    if local_dirty && !settled && st.is_host && st.in_session {
-        if let Some(active_seq) = st.cinematics.active_seq_name().map(str::to_string) {
-            if !active_seq.is_empty() {
-                out_msgs.push((None, NetMessage::CutsceneEnded { seq_name: active_seq }));
+    if local_dirty && !settled {
+        if st.is_host && st.in_session {
+            if let Some(active_seq) = st.cinematics.active_seq_name().map(str::to_string) {
+                if !active_seq.is_empty() {
+                    out_msgs.push((None, NetMessage::CutsceneEnded { seq_name: active_seq }));
+                }
             }
         }
+        st.cinematics.on_local_loading_started(g);
     }
     let same_zone_peers = st.streaming.same_zone_settled_peers();
     let local_pos = st.proxies.local_pawn_world_pos();
@@ -1822,7 +1884,8 @@ pub fn execute_gameplay_rpc(
     let st = &mut *st;
     match op {
         GameplayRpcOp::EnterWorld { location } => {
-            // Despawn remote proxies before calling `ChangeLevelEvent`.
+            // Despawn remote proxies & unload any cross-zone fallback lighting sublevel before
+            // calling `ChangeLevelEvent`.
             let pre_loc = st.streaming.local_location_id().to_string();
             st.proxies.set_local_zone_state(
                 &pre_loc,
@@ -1831,6 +1894,9 @@ pub fn execute_gameplay_rpc(
                 st.outfits.is_wardrobe_open(),
                 g,
             );
+            let tod_ready = !st.time_of_day.needs_pre_travel_unload()
+                || st.time_of_day.prepare_for_travel_tick(g, 0.0);
+            st.streaming.set_external_travel_hold(!tod_ready);
             let res =
                 st.streaming
                     .enter_world_from_menu(g, location.as_deref(), out_msgs, out_toasts)?;
@@ -1869,7 +1935,8 @@ pub fn execute_gameplay_rpc(
             location_id,
             force_follow_warp,
         } => {
-            // Despawn remote proxies before calling `ChangeLevelEvent`.
+            // Despawn remote proxies & unload any cross-zone fallback lighting sublevel before
+            // calling `ChangeLevelEvent`.
             let pre_loc = st.streaming.local_location_id().to_string();
             st.proxies.set_local_zone_state(
                 &pre_loc,
@@ -1878,6 +1945,9 @@ pub fn execute_gameplay_rpc(
                 st.outfits.is_wardrobe_open(),
                 g,
             );
+            let tod_ready = !st.time_of_day.needs_pre_travel_unload()
+                || st.time_of_day.prepare_for_travel_tick(g, 0.0);
+            st.streaming.set_external_travel_hold(!tod_ready);
             let res = st.streaming.rpc_travel_to(
                 g,
                 &location_id,
@@ -1931,6 +2001,9 @@ pub fn execute_gameplay_rpc(
                     st.outfits.is_wardrobe_open(),
                     g,
                 );
+                let tod_ready = !st.time_of_day.needs_pre_travel_unload()
+                    || st.time_of_day.prepare_for_travel_tick(g, 0.0);
+                st.streaming.set_external_travel_hold(!tod_ready);
             }
             match st
                 .streaming

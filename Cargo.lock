@@ -309,15 +309,17 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lutt-assets"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "lutt-coop-dll"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "lutt-assets",
  "lutt-gvas",
  "lutt-protocol",
+ "lutt-qol",
+ "lutt-qol-schema",
  "lutt-transport",
  "lutt-ue5",
  "serde",
@@ -327,24 +329,47 @@ dependencies = [
 
 [[package]]
 name = "lutt-gvas"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "lutt-installer"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "lutt-protocol"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
+ "lutt-qol-schema",
  "postcard",
  "serde",
  "toml",
 ]
 
 [[package]]
+name = "lutt-qol"
+version = "1.2.0"
+dependencies = [
+ "lutt-assets",
+ "lutt-gvas",
+ "lutt-qol-schema",
+ "lutt-ue5",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "lutt-qol-schema"
+version = "1.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "lutt-transport"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chacha20poly1305",
  "lutt-protocol",
@@ -362,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "lutt-ue5"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "minhook",
  "windows-sys 0.59.0",

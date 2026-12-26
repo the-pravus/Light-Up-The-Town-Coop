@@ -504,6 +504,7 @@ enum PendingCoopCmd {
     CloseMain,
     OpenPause(Option<PauseCoopTab>),
     ClosePause,
+    OpenOptionsMenu(std::sync::mpsc::SyncSender<Result<serde_json::Value, String>>),
     RefreshModals,
     WidgetClicked(CoopWidgetRole),
     ConfirmPromptAnswered(bool),
@@ -1334,6 +1335,12 @@ impl CoopUiState {
                             ..Default::default()
                         })
                     }
+                    CheatAction::SetJumpBoostPct(pct) => {
+                        let _ = lutt_qol::config_store::update_creative(|c| {
+                            c.solo_jump_boost_pct = lutt_protocol::clamp_jump_boost_pct(pct);
+                        });
+                        None
+                    }
                     CheatAction::SetTimeOfDay(preset) => Some(sync::SandboxConfigPatch {
                         time_of_day: Some(preset),
                         ..Default::default()
@@ -1409,6 +1416,12 @@ impl CoopUiState {
                         move_speed_pct: Some(clamp_move_speed_pct(scale_pct)),
                         ..Default::default()
                     })
+                }
+                CheatAction::SetJumpBoostPct(pct) => {
+                    let _ = lutt_qol::config_store::update_creative(|c| {
+                        c.solo_jump_boost_pct = lutt_protocol::clamp_jump_boost_pct(pct);
+                    });
+                    None
                 }
                 CheatAction::SetTimeOfDay(preset) => Some(sync::SandboxConfigPatch {
                     time_of_day: Some(preset),
@@ -3913,6 +3926,10 @@ pub fn on_engine_tick(_engine: *mut c_void, delta_seconds: f32, _b_idle_mode: bo
                 }
                 let _ = tx.send(res);
             }
+            PendingCoopCmd::OpenOptionsMenu(tx) => {
+                let res = unsafe { trigger_active_options_button(g) };
+                let _ = tx.send(res);
+            }
             PendingCoopCmd::SetPeerMod {
                 peer_id,
                 enabled,
@@ -4820,6 +4837,52 @@ pub fn rpc_cutscene_vote_action(
 /// Dispatches a gameplay sync RPC onto the UE5 game thread when live
 /// (or executes synchronously when headless/unit-testing), flushing outbound network
 /// packets & toasts in the same tick while preserving lock order `ui -> sync`.
+/// Opens the native UE Options menu by clicking `button_options` on the active
+/// `W_MainMenu_C` (or `Widget_Pause_C`) on the UE game thread with zero desktop focus steal.
+pub fn rpc_open_options_menu() -> Result<serde_json::Value, String> {
+    if COOP_LIVE_TICKS.load(Ordering::Acquire) == 0 {
+        return Err("no active menu open".to_string());
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _gen = COOP_CMD_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    {
+        let mut st = state_lock().lock().map_err(|_| "coop UI mutex poisoned")?;
+        st.pending_cmds.push_back(PendingCoopCmd::OpenOptionsMenu(tx));
+    }
+    rx.recv_timeout(std::time::Duration::from_millis(3000))
+        .map_err(|_| "open_options_menu timed out waiting for UE game thread".to_string())?
+}
+
+unsafe fn trigger_active_options_button(g: &EngineGlobals) -> Result<serde_json::Value, String> {
+    for cls_name in ["W_MainMenu_C", "Widget_Pause_C"] {
+        let live = ue_ui::find_live_objects_by_class(g, cls_name);
+        let Some(&menu) = live
+            .iter()
+            .rev()
+            .find(|&&w| ue_ui::is_widget_active_in_viewport(g, w))
+        else {
+            continue;
+        };
+        let Some(btn) = ue_ui::read_obj_prop(g, menu, "button_options") else {
+            continue;
+        };
+        if cls_name == "W_MainMenu_C" {
+            crate::ui::main_menu::keep_main_menu_awake(g, false);
+        }
+        let fn_nm = invoke_hooked_button_click(g, btn)?;
+        logger::info(
+            "COOP_UI",
+            &format!("open_options_menu_clicked menu={cls_name} handler={fn_nm}"),
+        );
+        return Ok(serde_json::json!({
+            "ok": true,
+            "menu": cls_name,
+            "handler": fn_nm,
+        }));
+    }
+    Err("no active W_MainMenu_C or Widget_Pause_C with button_options".to_string())
+}
+
 pub fn rpc_execute_gameplay(op: sync::GameplayRpcOp) -> Result<String, String> {
     if COOP_LIVE_TICKS.load(Ordering::Acquire) == 0 {
         let mut st = state_lock().lock().map_err(|_| "coop UI mutex poisoned")?;
@@ -5541,7 +5604,7 @@ mod tests {
             format_travel_mode,
         };
 
-        assert_eq!(crate::boot::MOD_VERSION, "1.1.0");
+        assert_eq!(crate::boot::MOD_VERSION, "1.2.0");
         assert_eq!(format_lobby_privacy(LobbyPrivacy::FriendsOnly), "Friends Only");
         assert_eq!(format_lobby_privacy(LobbyPrivacy::Private), "Private");
         assert_eq!(format_lobby_privacy(LobbyPrivacy::Public), "Public");
@@ -5933,8 +5996,8 @@ mod tests {
     fn bug_live_07_open_pause_modal_resets_toggled_sprint_and_aim() {
         let _guard = COOP_UI_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let mut acc = crate::input::get_config_snapshot().accessibility;
-        acc.sprint_mode = lutt_protocol::config::SprintMode::Toggle;
-        acc.aim_mode = lutt_protocol::config::HoldToggleMode::Toggle;
+        acc.sprint_mode = lutt_qol_schema::config::SprintMode::Toggle;
+        acc.aim_mode = lutt_qol_schema::config::HoldToggleMode::Toggle;
         let _ = crate::input::set_accessibility(acc);
 
         let s1 = crate::input::simulate_accessibility_event("sprint", true, 0.0);

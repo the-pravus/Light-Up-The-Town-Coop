@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 282 52" width="282" height="52" role="img" aria-label="Watch 39s Co-op Trailer">
+  <defs>
+    <linearGradient id="pillIndigo" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#312e81"/>
+    </linearGradient>
+    <filter id="indGlow" x="-8%" y="-25%" width="116%" height="150%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#6366f1" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+  <rect x="4" y="4" width="274" height="44" rx="22" fill="url(#pillIndigo)" stroke="#818cf8" stroke-width="1.5" filter="url(#indGlow)"/>
+  <g transform="translate(27,16)">
+    <circle cx="10" cy="10" r="9.5" fill="#6366f1" fill-opacity="0.28" stroke="#a5b4fc" stroke-width="1.4"/>
+    <path d="M8.2 6.4 L14.5 10 L8.2 13.6 Z" fill="#fdf8e6"/>
+  </g>
+  <text x="58" y="31.5" fill="#fdf8e6" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="600" letter-spacing="0.1">Watch 39s Co-op Trailer</text>
+</svg>

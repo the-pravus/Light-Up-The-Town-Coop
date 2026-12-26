@@ -8,6 +8,7 @@
 
 pub mod bg_playtest;
 pub mod boot;
+pub mod coop_bridge;
 pub mod input;
 pub mod logger;
 pub mod proxy;
@@ -15,6 +16,11 @@ pub mod rpc;
 pub mod sync;
 pub mod ui;
 pub mod win32;
+
+/// Null-framed edition marker inspected by the installer and PE auditor.
+#[used]
+#[no_mangle]
+pub static LUTT_MOD_EDITION_MARKER: [u8; 29] = *b"\0LUTT_MOD_EDITION=coop:1.2.0\0";
 
 #[cfg(not(test))]
 mod dll_entry {
@@ -70,5 +76,18 @@ mod dll_entry {
             _ => 1,
         }))
         .unwrap_or(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LUTT_MOD_EDITION_MARKER;
+
+    #[test]
+    fn edition_marker_is_exact_nul_framed_coop_v120() {
+        assert_eq!(LUTT_MOD_EDITION_MARKER.len(), 29);
+        assert_eq!(LUTT_MOD_EDITION_MARKER[0], 0);
+        assert_eq!(LUTT_MOD_EDITION_MARKER[28], 0);
+        assert_eq!(&LUTT_MOD_EDITION_MARKER[1..28], b"LUTT_MOD_EDITION=coop:1.2.0");
     }
 }

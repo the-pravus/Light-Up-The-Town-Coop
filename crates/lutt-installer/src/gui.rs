@@ -9,9 +9,9 @@ use std::ptr;
 use crate::gui_win32 as g;
 use crate::installer::{
     self, InstallRequest, InstallStatus, InstallerError, LiveProcessProbe, ModInstallState,
-    MOD_VERSION,
+    MOD_VERSION, PREV_EDITION_BACKUP_NAME,
 };
-use crate::safety;
+use crate::safety::{self, ExistingDllKind};
 use crate::steam::{self, STEAM_LAUNCH_URI};
 use crate::win32::{self, from_wide_nul, to_wide};
 
@@ -79,7 +79,7 @@ impl GuiState {
                     .discovery
                     .as_ref()
                     .map(|d| d.game_dir.display().to_string())
-                    .unwrap_or_else(|| "Not detected — click Browse or drop game folder here".into());
+                    .unwrap_or_else(|| "Not detected. Click Browse or drop game folder here.".into());
                 Self::set_text(self.hwnd_edit_path, &path_str);
 
                 let mod_line = match &status.mod_state {
@@ -88,16 +88,27 @@ impl GuiState {
                     ModInstallState::InstalledCurrent { .. } => {
                         format!("Status: v{MOD_VERSION} Installed (Up to Date)")
                     }
-                    ModInstallState::UpdateAvailable { .. } => {
-                        format!("Status: Update Available (Bundled: v{MOD_VERSION})")
-                    }
+                    ModInstallState::UpdateAvailable { edition, .. } => match edition {
+                        ExistingDllKind::Coop { version } => {
+                            format!("Status: Upgrade LUTT-Coop {version} -> v{MOD_VERSION}")
+                        }
+                        ExistingDllKind::OtherEdition { edition, version } => {
+                            format!("Status: Found {edition}:{version} (will back up before replacing)")
+                        }
+                        ExistingDllKind::ThirdParty => {
+                            "Status: Found existing winhttp.dll (will back up before replacing)".to_string()
+                        }
+                        ExistingDllKind::None => {
+                            format!("Status: Update Available (Bundled: v{MOD_VERSION})")
+                        }
+                    },
                 };
                 let exe_line = if status.discovery.is_none() {
                     "Game EXE: Waiting for folder selection".to_string()
                 } else if status.game_exe_verified {
                     "Game EXE: Stock UE 5.4.4 Verified (SHA-256 match)".to_string()
                 } else {
-                    "Game EXE: Warning — Untested game patch detected".to_string()
+                    "Game EXE: Warning, untested game patch detected".to_string()
                 };
                 let proc_line = format!(
                     "Steam: {}   |   Game: {}",
@@ -105,7 +116,7 @@ impl GuiState {
                     if status.game_running { "RUNNING (close before install)" } else { "Closed" }
                 );
                 let extra_line = if !status.bundled_is_real {
-                    "Warning: Placeholder build (LUTT_EMBED_DLL_IS_REAL=0) — install disabled."
+                    "Warning: Placeholder build (LUTT_EMBED_DLL_IS_REAL=0), install disabled."
                         .to_string()
                 } else if !status.legacy_mods.is_empty() {
                     format!(
@@ -179,30 +190,50 @@ impl GuiState {
             backup_dir: safety::default_backup_dir(),
             disable_legacy,
             force_unknown_exe: false,
+            force_replace_edition: false,
         };
         let probe = LiveProcessProbe;
 
-        let res = match installer::install_mod(&req, &probe) {
-            Err(InstallerError::UntestedGameExe { actual, .. }) => {
-                let prompt = format!(
-                    "An untested Light Up The Town game patch was detected (SHA-256 {}...).\n\n\
-                     LUTT-Coop uses patch-tolerant AOB scanners. Install anyway?",
-                    &actual[..16.min(actual.len())]
-                );
-                if confirm_box(hwnd, &prompt) {
-                    req.force_unknown_exe = true;
-                    installer::install_mod(&req, &probe)
-                } else {
+        let res = loop {
+            match installer::install_mod(&req, &probe) {
+                Err(InstallerError::UntestedGameExe { actual, .. }) => {
+                    let prompt = format!(
+                        "An untested Light Up The Town game patch was detected (SHA-256 {}...).\n\n\
+                         LUTT-Coop uses patch-tolerant AOB scanners. Install anyway?",
+                        &actual[..16.min(actual.len())]
+                    );
+                    if confirm_box(hwnd, &prompt) {
+                        req.force_unknown_exe = true;
+                        continue;
+                    }
                     Self::set_text(self.hwnd_lbl_footer, "Install cancelled by user.");
                     return;
                 }
+                Err(InstallerError::OtherEditionPresent { label }) => {
+                    let prompt = format!(
+                        "Existing LUTT edition '{label}' was found in winhttp.dll.\n\n\
+                         Replace it with LUTT-Coop v{MOD_VERSION}?\n\
+                         The previous DLL will be saved to {PREV_EDITION_BACKUP_NAME}."
+                    );
+                    if confirm_box(hwnd, &prompt) {
+                        req.force_replace_edition = true;
+                        continue;
+                    }
+                    Self::set_text(self.hwnd_lbl_footer, "Install cancelled by user.");
+                    return;
+                }
+                other => break other,
             }
-            other => other,
         };
 
         match res {
             Ok(ok) => {
                 let mut note = format!("Installed LUTT-Coop v{MOD_VERSION}!");
+                if let Some(bak) = ok.dll_backup_path {
+                    if let Some(name) = bak.file_name().and_then(|n| n.to_str()) {
+                        note.push_str(&format!(" Saved previous DLL as {name}."));
+                    }
+                }
                 if let Some(b) = ok.save_backup {
                     note.push_str(&format!(
                         " Backed up {} solo save(s) to Backups/.",
@@ -241,12 +272,17 @@ impl GuiState {
         let probe = LiveProcessProbe;
         match installer::uninstall_mod(&game_dir, &probe) {
             Ok(res) => {
-                let msg = if res.removed {
-                    "Uninstalled LUTT-Coop cleanly. Game folder restored to vanilla; solo and co-op saves are safe."
+                let msg = if let Some(bak) = res.restored_from {
+                    format!(
+                        "Removed LUTT-Coop and restored {}. Solo and co-op saves are safe.",
+                        bak.file_name().and_then(|n| n.to_str()).unwrap_or("backup")
+                    )
+                } else if res.removed {
+                    "Uninstalled LUTT-Coop cleanly. Game folder restored to vanilla; solo and co-op saves are safe.".to_string()
                 } else {
-                    "LUTT-Coop was not installed."
+                    "LUTT-Coop was not installed.".to_string()
                 };
-                Self::set_text(self.hwnd_lbl_footer, msg);
+                Self::set_text(self.hwnd_lbl_footer, &msg);
                 let open_saves = unsafe {
                     g::SendMessageW(self.hwnd_chk_open_saves, g::BM_GETCHECK, 0, 0)
                         == g::BST_CHECKED as isize
@@ -257,7 +293,7 @@ impl GuiState {
                     let _ = win32::shell_open(hwnd, &saves.to_string_lossy());
                 }
                 self.refresh(hwnd);
-                msg_box(hwnd, msg, g::MB_ICONINFORMATION);
+                msg_box(hwnd, &msg, g::MB_ICONINFORMATION);
             }
             Err(err) => {
                 Self::set_text(self.hwnd_lbl_footer, &err.to_string());
@@ -270,7 +306,7 @@ impl GuiState {
 
 fn msg_box(hwnd: isize, text: &str, icon: u32) {
     let t = to_wide(text);
-    let cap = to_wide(&format!("Light Up The Town — Co-op Mod Setup v{MOD_VERSION}"));
+    let cap = to_wide(&format!("Light Up The Town Co-op Mod Setup v{MOD_VERSION}"));
     unsafe {
         g::MessageBoxW(hwnd, t.as_ptr(), cap.as_ptr(), g::MB_OK | icon);
     }
@@ -278,7 +314,7 @@ fn msg_box(hwnd: isize, text: &str, icon: u32) {
 
 fn confirm_box(hwnd: isize, text: &str) -> bool {
     let t = to_wide(text);
-    let cap = to_wide(&format!("Light Up The Town — Co-op Mod Setup v{MOD_VERSION}"));
+    let cap = to_wide(&format!("Light Up The Town Co-op Mod Setup v{MOD_VERSION}"));
     unsafe { g::MessageBoxW(hwnd, t.as_ptr(), cap.as_ptr(), g::MB_YESNO | g::MB_ICONWARNING) == g::IDYES }
 }
 
@@ -413,7 +449,7 @@ unsafe fn wnd_proc_inner(hwnd: isize, msg: u32, w_param: usize, l_param: isize) 
             sc(326), sc(314), sc(212), sc(36), ID_BTN_LAUNCH, h_font_bold,
         );
         st.hwnd_lbl_footer = create_ctrl(
-            hwnd, hinst, "STATIC", "Ready — 100% offline installer (no admin prompt required).",
+            hwnd, hinst, "STATIC", "Ready. Offline installer (no admin prompt required).",
             0, g::WS_CHILD | g::WS_VISIBLE | g::SS_LEFT,
             sc(18), sc(362), sc(520), sc(22), ID_LBL_FOOTER, h_font_ui,
         );
@@ -447,7 +483,7 @@ unsafe fn wnd_proc_inner(hwnd: isize, msg: u32, w_param: usize, l_param: isize) 
             let prev = g::SelectObject(hdc, st.h_font_title);
             g::SetTextColor(hdc, CLR_HEADER_GOLD);
             let mut title_rc = g::Rect { left: st.sc(18), top: st.sc(10), right: rc.right - st.sc(18), bottom: st.sc(40) };
-            let title_w = to_wide("Light Up The Town — Co-op Mod");
+            let title_w = to_wide("Light Up The Town Co-op Mod");
             g::DrawTextW(hdc, title_w.as_ptr(), -1, &mut title_rc, g::DT_LEFT | g::DT_SINGLELINE | g::DT_VCENTER);
 
             g::SelectObject(hdc, st.h_font_ui);
@@ -575,7 +611,7 @@ pub fn run_gui() -> i32 {
         let x = (g::GetSystemMetrics(g::SM_CXSCREEN) - win_w) / 2;
         let y = (g::GetSystemMetrics(g::SM_CYSCREEN) - win_h) / 2;
 
-        let title = to_wide(&format!("Light Up The Town — Co-op Mod Setup (v{MOD_VERSION})"));
+        let title = to_wide(&format!("Light Up The Town Co-op Mod Setup (v{MOD_VERSION})"));
         let style = g::WS_OVERLAPPED | g::WS_CAPTION | g::WS_SYSMENU | g::WS_MINIMIZEBOX;
         let hwnd = g::CreateWindowExW(
             0, cls_name.as_ptr(), title.as_ptr(), style, x, y, win_w, win_h, 0, 0, hinst, ptr::null_mut(),

@@ -179,11 +179,6 @@ fn state_lock() -> &'static Mutex<IsolationState> {
     STATE.get_or_init(|| Mutex::new(IsolationState::default()))
 }
 
-pub(crate) fn record_pe_rewrite() { PE_REWRITES.fetch_add(1, Ordering::Relaxed); }
-pub(crate) fn record_pe_reject() { PE_REJECTS.fetch_add(1, Ordering::Relaxed); }
-pub(crate) fn record_path_guard_redirect() { PATH_GUARD_REDIRECTS.fetch_add(1, Ordering::Relaxed); }
-pub(crate) fn record_path_guard_pass_isolated() { PATH_GUARD_PASS_ISOLATED.fetch_add(1, Ordering::Relaxed); }
-pub(crate) fn record_path_guard_reject() { PATH_GUARD_REJECTS.fetch_add(1, Ordering::Relaxed); }
 pub(crate) fn record_option_mirror() { OPTION_MIRRORS.fetch_add(1, Ordering::Relaxed); }
 pub(crate) fn record_bundle_packed() { BUNDLES_PACKED.fetch_add(1, Ordering::Relaxed); }
 pub(crate) fn record_bundle_unpacked() { BUNDLES_UNPACKED.fetch_add(1, Ordering::Relaxed); }
@@ -294,9 +289,26 @@ pub fn resolve_save_games_dir() -> PathBuf {
 
 /// Override the resolved `SaveGames` directory (for deterministic tests or custom runtime sandboxes).
 pub fn set_save_games_dir_override(dir: Option<PathBuf>) {
+    lutt_qol::save_router::set_save_games_dir_override(dir.clone());
     if let Ok(mut st) = state_lock().lock() {
         st.save_games_override = dir;
     }
+}
+
+/// Delegate co-op external override activation to `lutt_qol::save_router`.
+pub fn activate_coop_save(rel_prefix: &str) {
+    let _ = lutt_qol::save_router::set_external_override(Some("coop"), Some(rel_prefix));
+    lutt_qol::save_router::set_write_guard_active(false);
+}
+
+/// Delegate co-op external override clearing to `lutt_qol::save_router` so active solo profile resumes.
+pub fn deactivate_coop_save() {
+    let _ = lutt_qol::save_router::set_external_override(None, None);
+}
+
+/// Delegate post-co-op solo write guard state to `lutt_qol::save_router`.
+pub fn set_write_guard(active: bool) {
+    lutt_qol::save_router::set_write_guard_active(active);
 }
 
 pub fn coop_root_dir(save_games_dir: &Path) -> PathBuf {
@@ -560,6 +572,7 @@ pub fn is_solo_write_guard_active() -> bool {
 /// and the co-op world actors have been unloaded.
 pub fn clear_solo_write_guard_if_active() -> bool {
     let was_active = SOLO_WRITE_GUARD_PENDING_MENU.swap(false, Ordering::AcqRel);
+    set_write_guard(false);
     if was_active {
         logger::info("SAVE_ISO_GUARD_CLEARED", "reason=main_menu");
     }
@@ -586,6 +599,7 @@ pub(crate) fn set_active_guest_cache(host_steam_id: u64, campaign_id: &str, rel_
     }
     SOLO_WRITE_GUARD_PENDING_MENU.store(false, Ordering::Release);
     COOP_SAVE_ACTIVE.store(true, Ordering::Release);
+    activate_coop_save(rel_prefix);
     logger::info(
         "SAVE_ISO_ENTER",
         &format!("mode=guest_cache host_steam_id={host_steam_id} campaign_id={campaign_id} prefix={rel_prefix}"),
@@ -614,6 +628,7 @@ pub fn enter_coop_campaign_in(
     }
     SOLO_WRITE_GUARD_PENDING_MENU.store(false, Ordering::Release);
     COOP_SAVE_ACTIVE.store(true, Ordering::Release);
+    activate_coop_save(&rel_prefix);
     let _ = touch_slot_played_in(save_games_dir, &id, None);
     logger::info(
         "SAVE_ISO_ENTER",
@@ -772,6 +787,7 @@ pub fn promote_guest_cache_to_host_campaign_in(
     }
     SOLO_WRITE_GUARD_PENDING_MENU.store(false, Ordering::Release);
     COOP_SAVE_ACTIVE.store(true, Ordering::Release);
+    activate_coop_save(&rel_prefix);
     let _ = touch_slot_played_in(save_games_dir, &promoted_id, None);
     logger::info(
         "SAVE_ISO_PROMOTE",
@@ -837,8 +853,12 @@ pub fn leave_coop_campaign(globals: Option<&EngineGlobals>) -> Result<LeaveRepor
     // from an in-world co-op map cannot flush co-op decorations into solo saves.
     if flush.flushed_decorations {
         SOLO_WRITE_GUARD_PENDING_MENU.store(true, Ordering::Release);
+        set_write_guard(true);
+    } else {
+        set_write_guard(false);
     }
     COOP_SAVE_ACTIVE.store(false, Ordering::Release);
+    deactivate_coop_save();
     if let Some(g) = globals {
         let _ = crate::sync::ue_hooks::reload_game_instance_saves(g);
     }

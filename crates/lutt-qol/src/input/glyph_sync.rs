@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use lutt_assets::{all_glyphs, compose_movement_cluster_png, GlyphPack};
-use lutt_protocol::config::{ControlsConfig, PromptPlatform};
-use lutt_protocol::input_conflict::{ActionSlot, DeviceSlot, ImcContext, InputConflictSolver};
+use lutt_qol_schema::config::{ControlsConfig, PromptPlatform};
+use lutt_qol_schema::input_conflict::{ActionSlot, DeviceSlot, ImcContext, InputConflictSolver};
 use lutt_ue5::{
     const_assert, find_function, find_object_by_name, fname_from_str, global_name_pool,
     import_buffer_as_rooted_texture2d, install_detour, invoke_process_event, is_readable_range,
@@ -27,7 +27,7 @@ use lutt_ue5::{
 };
 
 use crate::input::config::effective_ui_confirm_cancel_gamepad;
-use crate::logger;
+use crate::runtime::logger;
 
 /// Telemetry snapshot of the 4-layer prompt glyph sync engine.
 #[derive(Debug, Clone, Default)]
@@ -647,7 +647,7 @@ fn pack_tag(pack: GlyphPack) -> u8 {
     }
 }
 
-/// Execute Layers 2–4 of the Global Prompt Icon Sync Engine on the UE game thread.
+/// Execute Layers 2-4 of the Global Prompt Icon Sync Engine on the UE game thread.
 ///
 /// # Safety
 /// Must run on the UE game thread after `lutt_ue5::is_engine_ready(g)`.
@@ -930,7 +930,7 @@ unsafe fn patch_single_datatable(
     short_name: &str,
     desired: &[(&str, Option<String>, Option<String>)],
 ) -> usize {
-    let mut dt = crate::ui::registry::ue_ui::find_object_cached_safe(g, full_path, false);
+    let mut dt = crate::ui_core::registry::ue_ui::find_object_cached_safe(g, full_path, false);
     if dt.is_null() {
         if let Some(obj) = find_object_by_name(arr, pool, short_name) {
             dt = obj;
@@ -1032,8 +1032,8 @@ unsafe fn get_or_import_pack_texture(
     }
     match import_buffer_as_rooted_texture2d(g, world_ctx, png_bytes) {
         Ok(tex) => {
-            if let Some((w, h)) = crate::ui::registry::ue_ui::query_texture2d_size(g, tex) {
-                crate::ui::registry::record_vram_texture_size(&format!("glyph:{ue_key}"), w, h);
+            if let Some((w, h)) = crate::ui_core::registry::ue_ui::query_texture2d_size(g, tex) {
+                crate::ui_core::registry::record_vram_texture_size(&format!("glyph:{ue_key}"), w, h);
             }
             let weak = (*tex).to_weak(arr);
             if let Ok(mut st) = lock_state().lock() {
@@ -1300,9 +1300,9 @@ unsafe fn hydrate_keyboard_controller_data(
                 let png = compose_movement_cluster_png(&wasd[0], &wasd[1], &wasd[2], &wasd[3]);
                 match import_buffer_as_rooted_texture2d(g, world_ctx, &png) {
                     Ok(t) => {
-                        if let Some((w, h)) = crate::ui::registry::ue_ui::query_texture2d_size(g, t)
+                        if let Some((w, h)) = crate::ui_core::registry::ue_ui::query_texture2d_size(g, t)
                         {
-                            crate::ui::registry::record_vram_texture_size("glyph:Ampersand", w, h);
+                            crate::ui_core::registry::record_vram_texture_size("glyph:Ampersand", w, h);
                         }
                         if let Ok(mut st) = lock_state().lock() {
                             st.wasd_textures.insert(wasd.clone(), (*t).to_weak(arr));
@@ -1499,7 +1499,7 @@ mod tests {
     }
 
     #[test]
-    fn aud_p0_07_input_type_restore_guard_restores_on_normal_and_panic_unwind() {
+    fn input_type_restore_guard_restores_on_normal_and_panic_unwind() {
         let mut fake_sub: UCommonInputSubsystem = unsafe { core::mem::zeroed() };
         fake_sub.current_input_type = ECommonInputType::MouseAndKeyboard;
         let sub_ptr: *mut UCommonInputSubsystem = &mut fake_sub;
@@ -1536,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn aud_p0_07_detours_contain_null_and_zero_trampoline_without_unwinding() {
+    fn detours_contain_null_and_zero_trampoline_without_unwinding() {
         let mut brush_sentinel = 0x1234_usize;
         let out_ptr = (&mut brush_sentinel as *mut usize) as *mut c_void;
         ORIG_GET_ICON_EIA.store(0, Ordering::Release);

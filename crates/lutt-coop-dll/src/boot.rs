@@ -431,7 +431,15 @@ pub unsafe extern "system" fn bootstrap_thread_entry(_param: *mut c_void) -> u32
 
 fn run_bootstrap() {
     let _ = BOOT_START_TIME.set(Instant::now());
+    crate::coop_bridge::register();
     let cfg = bg_playtest::init_config();
+    if let Some(saved_dir) = cfg.coop_mod_dir.parent() {
+        let cp_dir = saved_dir.join("CommunityPatch");
+        let _ = crate::coop_bridge::import_community_patch_configs_if_absent(
+            &cp_dir,
+            &cfg.coop_mod_dir,
+        );
+    }
     let log_path = logger::init(&cfg.coop_mod_dir);
     let exe_path = win32::current_exe_path_string();
     let pid = unsafe { GetCurrentProcessId() };
@@ -586,16 +594,15 @@ fn run_bootstrap() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // Initialize save isolation, the input remapper, and the native Co-op UI.
+    // Initialize hosted lutt-qol core (single GetSaveGamePath hook + input + UI + QoL),
+    // co-op sync, and native Co-op UI.
     if let Some(g) = ENGINE_GLOBALS.get() {
+        lutt_qol::runtime::boot_core::init_hosted_subsystems(g, &cfg.coop_mod_dir);
+        logger::info(
+            "QOL_HOSTED",
+            &format!("ok=true coop_mod_dir=\"{}\"", cfg.coop_mod_dir.display()),
+        );
         crate::sync::init(g);
-        match crate::input::init(g, &cfg.coop_mod_dir) {
-            Ok(()) => logger::info(
-                "INPUT_INIT",
-                &format!("ok=true coop_mod_dir=\"{}\"", cfg.coop_mod_dir.display()),
-            ),
-            Err(err) => logger::error("INPUT_INIT", &format!("ok=false err=\"{err}\"")),
-        }
         match crate::ui::init(g, &cfg.coop_mod_dir) {
             Ok(()) => logger::info(
                 "COOP_UI_INIT",
@@ -885,7 +892,7 @@ fn on_engine_tick(engine: *mut c_void, delta_seconds: f32, b_idle_mode: bool) {
         }
     }
     crate::sync::on_engine_tick();
-    crate::input::on_engine_tick(engine, safe_dt, b_idle_mode);
+    lutt_qol::runtime::boot_core::tick_hosted_subsystems(engine, safe_dt, b_idle_mode);
     crate::ui::on_engine_tick(engine, safe_dt, b_idle_mode);
 
     let mod_ms = (tick_start.elapsed().as_secs_f64() * 1000.0) as f32;
@@ -955,7 +962,7 @@ fn on_process_event(obj: *mut c_void, func: *mut c_void, parms: *mut c_void) -> 
         return false;
     }
     PE_CALLBACK_HITS.fetch_add(1, Ordering::Relaxed);
-    if crate::input::on_process_event(obj, func, parms) {
+    if lutt_qol::runtime::boot_core::process_event_hosted_subsystems(obj, func, parms) {
         return true;
     }
     if crate::ui::on_process_event(obj, func, parms) {
@@ -973,8 +980,8 @@ pub fn shutdown_on_ue_exit(reason: &str) {
     }
     logger::info("SHUTDOWN", &format!("ue_exit=true reason={reason}"));
     crate::ui::shutdown();
-    crate::input::shutdown();
     crate::sync::shutdown();
+    lutt_qol::runtime::boot_core::shutdown_hosted_subsystems();
 }
 
 /// Signal background threads to stop and unhook cleanly on dynamic `FreeLibrary`.
@@ -982,8 +989,8 @@ pub fn shutdown_clean() {
     let already_shut = SHUTDOWN.swap(true, Ordering::SeqCst);
     if !already_shut {
         crate::ui::shutdown();
-        crate::input::shutdown();
         crate::sync::shutdown();
+        lutt_qol::runtime::boot_core::shutdown_hosted_subsystems();
     }
     let _ = unsafe { lutt_ue5::remove_core_hooks() };
     logger::info("SHUTDOWN", "clean_detach=true");

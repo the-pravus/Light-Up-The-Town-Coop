@@ -334,8 +334,8 @@ fn save_games_dir_honors_test_root_and_saveddirsuffix() {
         PathBuf::from(r"C:\Temp\SaveGames")
     );
     assert_eq!(
-        resolve_save_games_dir_from(None, Some("BgVerifyP3"), Some(app)),
-        PathBuf::from(r"C:\Users\Player\AppData\Local\LightUpTheTown\SavedBgVerifyP3\SaveGames")
+        resolve_save_games_dir_from(None, Some("IsolatedTest"), Some(app)),
+        PathBuf::from(r"C:\Users\Player\AppData\Local\LightUpTheTown\SavedIsolatedTest\SaveGames")
     );
     assert_eq!(
         resolve_save_games_dir_from(None, Some("../escape"), Some(app)),
@@ -975,6 +975,8 @@ fn make_cable_rec(
         ],
         rendered_mesh_scale: [1.0, 1.0, 1.0],
         icicle_variant: None,
+        bulb_rgb: None,
+        bulb_spacing_cm: None,
     }
 }
 
@@ -998,6 +1000,8 @@ fn make_ornament_rec(
         particle_positions: Vec::new(),
         rendered_mesh_scale: [1.0, 1.0, 1.0],
         icicle_variant: None,
+        bulb_rgb: None,
+        bulb_spacing_cm: None,
     }
 }
 
@@ -1592,6 +1596,8 @@ fn t2_and_t10_sync_4p_8p_shop_stampede_and_chained_host_migration_a_to_b_to_c() 
         particle_positions: Vec::new(),
         rendered_mesh_scale: [1.0, 1.0, 1.0],
         icicle_variant: None,
+        bulb_rgb: None,
+        bulb_spacing_cm: None,
     };
     let mut b_dec_out = Vec::new();
     dec_b.rpc_place_decoration(None, rec_prop_b.clone(), false, &mut b_dec_out).unwrap();
@@ -2588,6 +2594,8 @@ fn t11_sync_mega_town_1000_dec_4_zones_7_peer_late_join_unicode_and_cold_reload(
                 particle_positions: particles,
                 rendered_mesh_scale: [1.0, 1.0, 1.0],
                 icicle_variant: None,
+                bulb_rgb: None,
+                bulb_spacing_cm: None,
             });
         }
         let slot_stem = file_name.trim_end_matches(".sav");
@@ -4759,4 +4767,231 @@ fn time_of_day_state_machine_recovers_from_stalled_load_timeout() {
         LightingSwapCommand::Load("Lighting_SchoolEvening".to_string())
     );
     assert_eq!(mgr.snapshot().swaps_timed_out, 1);
+}
+
+#[test]
+fn time_of_day_pre_travel_unloads_fallback_before_change_level_and_suspends() {
+    use crate::sync::time_of_day::{
+        LightingSwapCommand, LiveLightingEntry, TimeOfDaySyncManager, TravelPrepStatus,
+    };
+    use crate::sync::streaming::StreamingSyncManager;
+    use lutt_protocol::messages::TimeOfDayPreset;
+
+    let mut tod = TimeOfDaySyncManager::default();
+    let mut streaming = StreamingSyncManager::default();
+    streaming.set_local_zone_for_test("TutHome", lutt_protocol::messages::PeerLoadState::Settled);
+
+    // Load cross-zone fallback Lighting_Suburb03Night inside TutHome.
+    tod.set_desired_preset(TimeOfDayPreset::Night);
+    let entries_morning = vec![
+        LiveLightingEntry {
+            name: "LightingScenario_TutHome_Morning".to_string(),
+            is_loaded: true,
+            is_visible: true,
+            should_be_loaded: true,
+            is_pending: false,
+        },
+        LiveLightingEntry {
+            name: "Lighting_SchoolNight".to_string(),
+            is_loaded: false,
+            is_visible: false,
+            should_be_loaded: false,
+            is_pending: false,
+        },
+        LiveLightingEntry {
+            name: "Lighting_Suburb03Night".to_string(),
+            is_loaded: false,
+            is_visible: false,
+            should_be_loaded: false,
+            is_pending: false,
+        },
+    ];
+    assert_eq!(
+        tod.step_state_machine("TutHome", &entries_morning, 0.016),
+        LightingSwapCommand::Unload(vec!["LightingScenario_TutHome_Morning".to_string()])
+    );
+    let entries_fallback_loaded = vec![
+        LiveLightingEntry {
+            name: "LightingScenario_TutHome_Morning".to_string(),
+            is_loaded: false,
+            is_visible: false,
+            should_be_loaded: false,
+            is_pending: false,
+        },
+        LiveLightingEntry {
+            name: "Lighting_Suburb03Night".to_string(),
+            is_loaded: true,
+            is_visible: true,
+            should_be_loaded: true,
+            is_pending: false,
+        },
+    ];
+    assert_eq!(
+        tod.step_state_machine("TutHome", &entries_fallback_loaded, 0.016),
+        LightingSwapCommand::FinishSyncLoadedLevels("Lighting_Suburb03Night".to_string())
+    );
+    assert!(tod.needs_pre_travel_unload());
+
+    // Travel hold blocks ChangeLevelEvent until fallback finishes unloading.
+    streaming.set_external_travel_hold(tod.needs_pre_travel_unload());
+    assert!(!streaming.is_ready_for_travel(None));
+    tod.set_travel_suspended(true);
+    assert!(tod.is_travel_suspended());
+
+    // Step 1: requests unload of Lighting_Suburb03Night.
+    assert_eq!(
+        tod.step_prepare_for_travel(&entries_fallback_loaded, 0.016),
+        TravelPrepStatus::Unloading(vec!["Lighting_Suburb03Night".to_string()])
+    );
+    // Step 2: waits non-blockingly while UE unloads.
+    let entries_unloading = vec![LiveLightingEntry {
+        name: "Lighting_Suburb03Night".to_string(),
+        is_loaded: true,
+        is_visible: false,
+        should_be_loaded: false,
+        is_pending: true,
+    }];
+    assert_eq!(
+        tod.step_prepare_for_travel(&entries_unloading, 0.1),
+        TravelPrepStatus::WaitingUnload
+    );
+    // Step 3: once unloaded, travel becomes ready and hold clears.
+    let entries_clean = vec![LiveLightingEntry {
+        name: "Lighting_SchoolNight".to_string(),
+        is_loaded: false,
+        is_visible: false,
+        should_be_loaded: false,
+        is_pending: false,
+    }];
+    assert_eq!(
+        tod.step_prepare_for_travel(&entries_clean, 0.1),
+        TravelPrepStatus::Ready
+    );
+    assert!(!tod.needs_pre_travel_unload());
+    streaming.set_external_travel_hold(false);
+    assert!(streaming.is_ready_for_travel(None));
+}
+
+#[test]
+fn coop_deco_qol_delete_redo_undo_mints_fresh_guid_preserving_tombstone() {
+    use crate::sync::decorations::DecorationSyncManager;
+    use lutt_protocol::messages::{DecEditOp, NetMessage};
+    use lutt_protocol::{Guid, HOST_PEER_ID};
+    use lutt_qol::bridge::QolDecoOp;
+
+    let mut mgr = DecorationSyncManager::default();
+    mgr.set_session(true, true, HOST_PEER_ID);
+    mgr.set_local_zone("TutHome");
+
+    let orig_guid = Guid::from_hex("c1200001000040008000000000000004").unwrap();
+    let rec = make_cable_rec(orig_guid, TEST_STYLE_WARM_WHITE, 100.0, false);
+    let mut out = Vec::new();
+    mgr.rpc_place_decoration(None, rec, false, &mut out).unwrap();
+    assert_eq!(mgr.snapshot().active_zone_count, 1);
+
+    // DeleteTarget tombstones the original GUID in ZoneDecDag.
+    out.clear();
+    mgr.submit_qol_deco_op(
+        None,
+        &QolDecoOp::DeleteTarget {
+            guid: orig_guid.to_hex(),
+        },
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(mgr.snapshot().active_zone_count, 0);
+
+    // Redo must mint a fresh GUID, preserve the tombstone on orig_guid, and replicate Upsert.
+    out.clear();
+    mgr.submit_qol_deco_op(None, &QolDecoOp::Redo, &mut out)
+        .expect("Redo after DeleteTarget must succeed in Co-op");
+    assert_eq!(mgr.snapshot().active_zone_count, 1);
+    let redo_guid = out
+        .iter()
+        .find_map(|(_, msg)| match msg {
+            NetMessage::DecEditCommit {
+                guid,
+                op: DecEditOp::Upsert { .. },
+                ..
+            } => Some(*guid),
+            _ => None,
+        })
+        .expect("Redo must broadcast DecEditCommit::Upsert");
+    assert_ne!(redo_guid, orig_guid, "Redo must mint a new GUID");
+
+    // Subsequent DeleteTarget on the newly minted GUID succeeds cleanly.
+    out.clear();
+    mgr.submit_qol_deco_op(
+        None,
+        &QolDecoOp::DeleteTarget {
+            guid: redo_guid.to_hex(),
+        },
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(mgr.snapshot().active_zone_count, 0);
+}
+
+#[test]
+fn coop_deco_qol_spacing_only_update_reaches_set_bulb_meta() {
+    use crate::sync::decorations::DecorationSyncManager;
+    use lutt_protocol::messages::{DecEditOp, NetMessage};
+    use lutt_protocol::{Guid, HOST_PEER_ID};
+    use lutt_qol::bridge::QolDecoOp;
+
+    let mut mgr = DecorationSyncManager::default();
+    mgr.set_session(true, true, HOST_PEER_ID);
+    mgr.set_local_zone("TutHome");
+
+    let guid = Guid::from_hex("d1200001000040008000000000000009").unwrap();
+    let rec = make_cable_rec(guid, TEST_STYLE_WARM_WHITE, 200.0, false);
+    let mut out = Vec::new();
+    mgr.rpc_place_decoration(None, rec, false, &mut out).unwrap();
+
+    out.clear();
+    mgr.submit_qol_deco_op(
+        None,
+        &QolDecoOp::SetBulbDensity {
+            guid: guid.to_hex(),
+            density: 28.5,
+        },
+        &mut out,
+    )
+    .expect("spacing-only SetBulbDensity must succeed");
+    assert!(out.iter().any(|(_, msg)| matches!(
+        msg,
+        NetMessage::DecEditCommit {
+            guid: g,
+            op: DecEditOp::SetBulbMeta {
+                bulb_rgb: None,
+                bulb_spacing_cm: Some(s),
+            },
+            ..
+        } if *g == guid && (*s - 28.5_f32).abs() < 1e-4_f32
+    )));
+
+    out.clear();
+    mgr.submit_qol_deco_op(
+        None,
+        &QolDecoOp::SetBulbColor {
+            guid: guid.to_hex(),
+            r: 0.25,
+            g: 0.75,
+            b: 1.0,
+        },
+        &mut out,
+    )
+    .expect("SetBulbColor must succeed");
+
+    let snap = mgr.snapshot();
+    let rec_snap = snap
+        .records
+        .iter()
+        .find(|r| r.guid == guid.to_hex())
+        .expect("record present in snapshot");
+    assert_eq!(rec_snap.bulb_spacing_cm, Some(28.5));
+    assert_eq!(rec_snap.bulb_rgb, Some([0.25, 0.75, 1.0]));
+    let json = serde_json::to_value(rec_snap).expect("serialize summary");
+    assert_eq!(json["bulb_spacing_cm"], serde_json::json!(28.5));
+    assert_eq!(json["bulb_rgb"], serde_json::json!([0.25, 0.75, 1.0]));
 }

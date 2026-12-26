@@ -1,5 +1,5 @@
 //! Embedded HiDPI glowing hardware layout diagrams (`2560x1280` KBM, `2048x1024` gamepads),
-//! normalized hotspot tables, `256x256` glow masks, and `3840x2160` night-sky modal backdrop.
+//! normalized hotspot tables, `256x256` glow masks, and `1600x900` night-sky modal backdrop.
 
 use crate::diagram_hotspots::{
     KBM_ANSI_HOTSPOTS, PS5_DUALSENSE_HOTSPOTS, SWITCH_PRO_HOTSPOTS, XBOX_SERIES_HOTSPOTS,
@@ -95,8 +95,8 @@ pub fn glow_mask_png(is_round: bool) -> &'static [u8] {
     }
 }
 
-/// Returns the pre-baked `3840x2160` 4K RGBA8 starry winter night-sky modal backdrop PNG
-/// (with 58px AA rounded corners, subtle warm-gold outer hairline, `>=2px` alpha=0 perimeter, and draped Christmas garlands).
+/// Returns the pre-baked `1600x900` RGBA8 starry winter night-sky modal backdrop PNG
+/// (with 24px AA rounded corners, subtle warm-gold outer hairline, `>=2px` alpha=0 perimeter, and draped Christmas garlands).
 pub fn menu_night_sky_bg_png() -> &'static [u8] {
     MENU_NIGHT_SKY_BG
 }

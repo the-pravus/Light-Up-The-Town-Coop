@@ -6,6 +6,8 @@ members = [
     "crates/lutt-transport",
     "crates/lutt-ue5",
     "crates/lutt-assets",
+    "crates/lutt-qol-schema",
+    "crates/lutt-qol",
     "crates/lutt-coop-dll",
     "crates/lutt-installer",
 ]

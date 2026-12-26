@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::safety::{
-    self, LegacyModItem, LegacyMoveReport, SaveBackupReport,
+    self, ExistingDllKind, LegacyModItem, LegacyMoveReport, SaveBackupReport,
 };
 use crate::sha256::{sha256_bytes, to_hex_lower};
 use crate::steam::{
@@ -21,6 +21,9 @@ pub const EMBEDDED_WINHTTP_DLL: &[u8] =
 pub const EMBEDDED_DLL_SHA256: &str = env!("LUTT_EMBED_DLL_SHA256");
 pub const EMBEDDED_DLL_IS_REAL: bool =
     matches!(env!("LUTT_EMBED_DLL_IS_REAL").as_bytes(), b"1");
+
+pub const PREV_EDITION_BACKUP_NAME: &str = "winhttp.dll.prev_edition.bak";
+pub const THIRDPARTY_BACKUP_NAME: &str = "winhttp.dll.thirdparty.bak";
 
 const GAME_SHIPPING_EXE_NAME: &str = "LightUpTheTown-Win64-Shipping.exe";
 const GAME_BOOTSTRAP_EXE_NAME: &str = "LightUpTheTown.exe";
@@ -49,8 +52,8 @@ impl ProcessProbe for LiveProcessProbe {
 pub enum ModInstallState {
     GameNotFound,
     NotInstalled,
-    InstalledCurrent { sha256: String },
-    UpdateAvailable { installed_sha256: String },
+    InstalledCurrent { sha256: String, edition: ExistingDllKind },
+    UpdateAvailable { installed_sha256: String, edition: ExistingDllKind },
 }
 
 impl ModInstallState {
@@ -60,6 +63,15 @@ impl ModInstallState {
             Self::NotInstalled => "not_installed",
             Self::InstalledCurrent { .. } => "installed",
             Self::UpdateAvailable { .. } => "update_available",
+        }
+    }
+
+    pub fn existing_edition(&self) -> ExistingDllKind {
+        match self {
+            Self::InstalledCurrent { edition, .. } | Self::UpdateAvailable { edition, .. } => {
+                edition.clone()
+            }
+            Self::GameNotFound | Self::NotInstalled => ExistingDllKind::None,
         }
     }
 }
@@ -88,6 +100,7 @@ pub struct InstallRequest {
     pub backup_dir: PathBuf,
     pub disable_legacy: bool,
     pub force_unknown_exe: bool,
+    pub force_replace_edition: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +110,8 @@ pub struct InstallResult {
     pub dll_size: usize,
     pub exe_verified: bool,
     pub exe_sha256: String,
+    pub replaced_kind: ExistingDllKind,
+    pub dll_backup_path: Option<PathBuf>,
     pub save_backup: Option<SaveBackupReport>,
     pub legacy_moved: Option<LegacyMoveReport>,
 }
@@ -105,6 +120,7 @@ pub struct InstallResult {
 pub struct UninstallResult {
     pub dll_path: PathBuf,
     pub removed: bool,
+    pub restored_from: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -113,6 +129,7 @@ pub enum InstallerError {
     GameRunning,
     PlaceholderDll,
     UntestedGameExe { actual: String, expected: String },
+    OtherEditionPresent { label: String },
     HashVerificationFailed { expected: String, actual: String },
     Io(String),
 }
@@ -122,6 +139,7 @@ impl InstallerError {
         match self {
             Self::GameRunning => 3,
             Self::UntestedGameExe { .. } => 4,
+            Self::OtherEditionPresent { .. } => 5,
             _ => 1,
         }
     }
@@ -137,11 +155,15 @@ impl fmt::Display for InstallerError {
             ),
             Self::PlaceholderDll => write!(
                 f,
-                "This installer binary was built with a placeholder winhttp.dll (LUTT_EMBED_DLL_IS_REAL=0) and refuses to install. Rebuild with a release winhttp.dll."
+                "This installer binary was built with a placeholder winhttp.dll (LUTT_EMBED_DLL_IS_REAL=0) and refuses to install. Pass --dll <path> or rebuild with a release winhttp.dll."
             ),
             Self::UntestedGameExe { actual, expected } => write!(
                 f,
                 "Untested LightUpTheTown-Win64-Shipping.exe detected (SHA-256 {actual}, expected stock {expected}). Pass --force to install anyway (AOB scanners are patch-tolerant)."
+            ),
+            Self::OtherEditionPresent { label } => write!(
+                f,
+                "Existing LUTT mod edition '{label}' found in winhttp.dll. Confirm replacement (or pass --force) to back it up to {PREV_EDITION_BACKUP_NAME} and install LUTT-Coop."
             ),
             Self::HashVerificationFailed { expected, actual } => write!(
                 f,
@@ -150,6 +172,14 @@ impl fmt::Display for InstallerError {
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
     }
+}
+
+pub fn load_external_dll(path: &Path) -> Result<(Vec<u8>, String, bool), InstallerError> {
+    let bytes = fs::read(path)
+        .map_err(|e| InstallerError::Io(format!("read dll '{}': {e}", path.display())))?;
+    let is_pe = bytes.len() >= 65_536 && bytes.starts_with(b"MZ");
+    let sha = to_hex_lower(&sha256_bytes(&bytes));
+    Ok((bytes, sha, is_pe))
 }
 
 /// Inspect current installation status for either an explicit path or auto-discovered Steam game.
@@ -203,13 +233,17 @@ pub fn inspect_status_with_payload(
             let mod_state = if dll_path.is_file() {
                 let installed_hash = safety::sha256_file(&dll_path)
                     .map_err(|e| InstallerError::Io(format!("hash installed winhttp.dll: {e}")))?;
+                let edition = safety::detect_dll_edition_file(&dll_path)
+                    .map_err(|e| InstallerError::Io(format!("scan winhttp.dll marker: {e}")))?;
                 if installed_hash.eq_ignore_ascii_case(bundled_sha256) {
                     ModInstallState::InstalledCurrent {
                         sha256: installed_hash,
+                        edition,
                     }
                 } else {
                     ModInstallState::UpdateAvailable {
                         installed_sha256: installed_hash,
+                        edition,
                     }
                 }
             } else {
@@ -302,6 +336,21 @@ pub fn install_mod_with_payload(
         });
     }
 
+    let dll_path = disc.game_dir.join(PROXY_DLL_REL);
+    let dll_dir = dll_path
+        .parent()
+        .ok_or_else(|| InstallerError::Io("invalid target DLL directory".into()))?;
+    let existing_kind = safety::detect_dll_edition_file(&dll_path)
+        .map_err(|e| InstallerError::Io(format!("inspect existing winhttp.dll: {e}")))?;
+
+    if let ExistingDllKind::OtherEdition { ref edition, ref version } = existing_kind {
+        if !req.force_replace_edition {
+            return Err(InstallerError::OtherEditionPresent {
+                label: format!("{edition}:{version}"),
+            });
+        }
+    }
+
     let ts = win32::local_timestamp();
     let save_backup = safety::backup_solo_saves(&req.save_dir, &req.backup_dir, &ts)
         .map_err(|e| InstallerError::Io(format!("solo save backup failed: {e}")))?;
@@ -313,10 +362,24 @@ pub fn install_mod_with_payload(
         None
     };
 
-    let dll_path = disc.game_dir.join(PROXY_DLL_REL);
-    let dll_dir = dll_path
-        .parent()
-        .ok_or_else(|| InstallerError::Io("invalid target DLL directory".into()))?;
+    let dll_backup_path = match existing_kind {
+        ExistingDllKind::OtherEdition { .. } => {
+            let bak = dll_dir.join(PREV_EDITION_BACKUP_NAME);
+            clear_readonly_if_exists(&bak);
+            fs::copy(&dll_path, &bak)
+                .map_err(|e| InstallerError::Io(format!("backup existing edition DLL: {e}")))?;
+            Some(bak)
+        }
+        ExistingDllKind::ThirdParty => {
+            let bak = dll_dir.join(THIRDPARTY_BACKUP_NAME);
+            clear_readonly_if_exists(&bak);
+            fs::copy(&dll_path, &bak)
+                .map_err(|e| InstallerError::Io(format!("backup third-party winhttp.dll: {e}")))?;
+            Some(bak)
+        }
+        ExistingDllKind::None | ExistingDllKind::Coop { .. } => None,
+    };
+
     let tmp_path = dll_dir.join(format!("winhttp.dll.tmp.{}", std::process::id()));
 
     clear_readonly_if_exists(&tmp_path);
@@ -355,12 +418,15 @@ pub fn install_mod_with_payload(
         dll_size: payload.len(),
         exe_verified,
         exe_sha256,
+        replaced_kind: existing_kind,
+        dll_backup_path,
         save_backup,
         legacy_moved,
     })
 }
 
-/// Remove `winhttp.dll` cleanly without touching solo saves, co-op saves, or backups.
+/// Remove `winhttp.dll` and restore any previous edition or third-party backup if present.
+/// Solo saves, co-op saves, and backups are left intact.
 pub fn uninstall_mod(
     game_dir: &Path,
     probe: &dyn ProcessProbe,
@@ -377,6 +443,9 @@ pub fn uninstall_mod(
     })?;
 
     let dll_path = disc.game_dir.join(PROXY_DLL_REL);
+    let dll_dir = dll_path
+        .parent()
+        .ok_or_else(|| InstallerError::Io("invalid target DLL directory".into()))?;
     let removed = if dll_path.exists() {
         clear_readonly_if_exists(&dll_path);
         fs::remove_file(&dll_path)
@@ -386,5 +455,25 @@ pub fn uninstall_mod(
         false
     };
 
-    Ok(UninstallResult { dll_path, removed })
+    let prev_edition = dll_dir.join(PREV_EDITION_BACKUP_NAME);
+    let third_party = dll_dir.join(THIRDPARTY_BACKUP_NAME);
+    let restored_from = if prev_edition.is_file() {
+        clear_readonly_if_exists(&prev_edition);
+        win32::atomic_replace_file(&prev_edition, &dll_path)
+            .map_err(|e| InstallerError::Io(format!("restore {PREV_EDITION_BACKUP_NAME}: {e}")))?;
+        Some(prev_edition)
+    } else if third_party.is_file() {
+        clear_readonly_if_exists(&third_party);
+        win32::atomic_replace_file(&third_party, &dll_path)
+            .map_err(|e| InstallerError::Io(format!("restore {THIRDPARTY_BACKUP_NAME}: {e}")))?;
+        Some(third_party)
+    } else {
+        None
+    };
+
+    Ok(UninstallResult {
+        dll_path,
+        removed,
+        restored_from,
+    })
 }

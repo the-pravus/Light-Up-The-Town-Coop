@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 96" width="960" height="96" role="img" aria-labelledby="title desc">
+  <title id="title">Hosting, Sandbox &amp; Saves</title>
+  <desc id="desc">Steam Room Codes, encrypted LAN, Host/Mod Sandbox, Time of Day, and isolated co-op worlds</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#12263a"/>
+      <stop offset="100%" stop-color="#142e3b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#5eead4"/>
+      <stop offset="50%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.08" cy="0.5" r="0.38">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="starGlow" cx="0.88" cy="0.45" r="0.22">
+      <stop offset="0%" stop-color="#99f6e4" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#99f6e4" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="1" y="1" width="958" height="94" rx="16" fill="url(#bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="1" y="1" width="958" height="94" rx="16" fill="url(#glow)"/>
+  <rect x="1" y="1" width="958" height="94" rx="16" fill="url(#starGlow)"/>
+  <line x1="20" y1="2.2" x2="940" y2="2.2" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1"/>
+  <rect x="16" y="18" width="6" height="60" rx="3" fill="url(#accent)"/>
+  <text x="42" y="47" fill="#fdf8e6" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="30" font-weight="700" letter-spacing="-0.3">Hosting, Sandbox &amp; Saves</text>
+  <text x="42" y="72" fill="#99f6e4" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="500" letter-spacing="0.15">Steam Room Codes, encrypted LAN, Host/Mod Sandbox, Time of Day, and isolated co-op worlds</text>
+  <g fill="#99f6e4" opacity="0.9">
+    <path d="M890 23 L893 32 L902 35 L893 38 L890 47 L887 38 L878 35 L887 32 Z"/>
+    <path d="M920 53 L921.8 58.2 L927 60 L921.8 61.8 L920 67 L918.2 61.8 L913 60 L918.2 58.2 Z" opacity="0.7"/>
+    <path d="M854 55 L855.3 58.7 L859 60 L855.3 61.3 L854 65 L852.7 61.3 L849 60 L852.7 58.7 Z" opacity="0.55"/>
+    <circle cx="840" cy="31" r="1.8" opacity="0.48"/>
+    <circle cx="928" cy="29" r="1.6" opacity="0.6"/>
+  </g>
+</svg>

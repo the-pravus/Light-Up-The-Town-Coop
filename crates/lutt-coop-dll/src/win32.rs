@@ -98,12 +98,6 @@ extern "system" {
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
     pub fn SetThreadExecutionState(esFlags: DWORD) -> DWORD;
-    pub fn SetProcessInformation(
-        hProcess: HANDLE,
-        ProcessInformationClass: i32,
-        ProcessInformation: *const c_void,
-        ProcessInformationSize: DWORD,
-    ) -> BOOL;
     pub fn OutputDebugStringA(lpOutputString: LPCSTR);
     pub fn K32GetProcessMemoryInfo(
         Process: HANDLE,

@@ -41,6 +41,8 @@ fn make_record(guid: Guid, parent: Guid, style: &str, x: f64) -> DecorationRecor
         particle_positions: vec![[x, 100.0, 50.0], [x + 200.0, 100.0, 50.0]],
         rendered_mesh_scale: [1.0, 1.0, 1.0],
         icicle_variant: None,
+        bulb_rgb: None,
+        bulb_spacing_cm: None,
     }
 }
 

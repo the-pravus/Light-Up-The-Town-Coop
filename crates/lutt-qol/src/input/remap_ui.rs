@@ -28,19 +28,19 @@ use std::sync::{Mutex, OnceLock};
 use lutt_assets::{
     ActionCategory, DiagramPlatform, COLOR_CONFLICT_CORAL, COLOR_LISTEN_AMBER, COLOR_SUCCESS_MINT,
 };
-use lutt_protocol::config::{
+use lutt_qol_schema::config::{
     ControlsConfig, CutsceneSkipInputMode, HoldToggleMode, PromptPlatform, SprintMode,
 };
-use lutt_protocol::input_conflict::{
+use lutt_qol_schema::input_conflict::{
     ActionSlot, BindCheck, DeviceSlot, ImcContext, InputConflictSolver,
 };
 use lutt_ue5::{
     slate_visibility, text_justify, EngineGlobals, FLinearColor, FName, FWeakObjectPtr, UObject,
 };
 
-use crate::boot::MOD_VERSION;
-use crate::logger;
-use crate::rpc::json_str;
+use crate::runtime::mod_version;
+use crate::runtime::logger;
+use crate::ui_core::json_str;
 
 // ---------------------------------------------------------------------------
 // LUTT UI & Wwise asset paths
@@ -379,7 +379,7 @@ struct InjectedNativeButton {
     label: &'static str,
     base: FLinearColor,
     shadow: FLinearColor,
-    style_cache: crate::ui::registry::ButtonStyleCache,
+    style_cache: crate::ui_core::registry::ButtonStyleCache,
 }
 
 struct UiState {
@@ -427,7 +427,7 @@ struct UiState {
     injected_native_buttons: Vec<InjectedNativeButton>,
     cancel_key_was_down: bool,
     modal_esc_was_down: bool,
-    click_dedup: crate::ui::registry::ClickDeduplicator,
+    click_dedup: crate::ui_core::registry::ClickDeduplicator,
     last_pressed_keys: Vec<String>,
     visuals_dirty: bool,
 }
@@ -479,7 +479,7 @@ impl Default for UiState {
             injected_native_buttons: Vec::new(),
             cancel_key_was_down: false,
             modal_esc_was_down: false,
-            click_dedup: crate::ui::registry::ClickDeduplicator::default(),
+            click_dedup: crate::ui_core::registry::ClickDeduplicator::default(),
             last_pressed_keys: Vec::new(),
             visuals_dirty: true,
         }
@@ -1658,7 +1658,7 @@ mod ue_bridge {
         g: &EngineGlobals,
         class_name_exact_or_suffix: &str,
     ) -> Vec<*mut UObject> {
-        let exact = crate::ui::registry::ue_ui::find_live_objects_by_class(
+        let exact = crate::ui_core::registry::ue_ui::find_live_objects_by_class(
             g,
             class_name_exact_or_suffix,
         );
@@ -1678,7 +1678,7 @@ mod ue_bridge {
         for idx in 0..n {
             let Some(obj) = arr.get_object(idx) else { continue };
             if (*obj).is_being_destroyed()
-                || !crate::ui::registry::is_live_non_template_object_flags((*obj).object_flags)
+                || !crate::ui_core::registry::is_live_non_template_object_flags((*obj).object_flags)
             {
                 continue;
             }
@@ -1794,7 +1794,7 @@ mod ue_bridge {
         if widget.is_null()
             || !is_readable_range(widget as usize, size_of::<UObject>())
             || !is_finite_color(col)
-            || crate::sync::is_local_loading_screen()
+            || crate::world_state::is_local_loading_screen()
         {
             return;
         }
@@ -2070,7 +2070,7 @@ mod ue_bridge {
         if img.is_null()
             || !is_readable_range(img as usize, size_of::<UObject>())
             || !is_finite_color(col)
-            || crate::sync::is_local_loading_screen()
+            || crate::world_state::is_local_loading_screen()
         {
             return;
         }
@@ -2085,7 +2085,7 @@ mod ue_bridge {
         if border.is_null()
             || !is_readable_range(border as usize, size_of::<UObject>())
             || !is_finite_color(col)
-            || crate::sync::is_local_loading_screen()
+            || crate::world_state::is_local_loading_screen()
         {
             return;
         }
@@ -2169,8 +2169,8 @@ mod ue_bridge {
             }
         }
         let tex = import_buffer_as_rooted_texture2d(g, world as *mut c_void, png_bytes).ok()?;
-        if let Some((w, h)) = crate::ui::registry::ue_ui::query_texture2d_size(g, tex) {
-            crate::ui::registry::record_vram_texture_size(key, w, h);
+        if let Some((w, h)) = crate::ui_core::registry::ue_ui::query_texture2d_size(g, tex) {
+            crate::ui_core::registry::record_vram_texture_size(key, w, h);
         }
         let weak = make_weak(g, tex);
         cache.insert(key.to_string(), weak);
@@ -2416,7 +2416,7 @@ pub fn format_preview_status_banner(
             let key_b = conflict_key
                 .map(|k| format_key_badge(k, diagram))
                 .unwrap_or_else(|| "B".to_string());
-            format!("conflict: {key_a} <-> {key_b} — Swap or Cancel")
+            format!("conflict: {key_a} <-> {key_b} - Swap or Cancel")
         }
         DiagramHighlightMode::Hover => {
             let key_lbl = hover_key
@@ -2491,7 +2491,7 @@ unsafe fn refresh_injected_native_buttons(g: &EngineGlobals, st: &mut UiState) {
                 return false;
             }
             if entry.owner_requires_viewport
-                && !crate::ui::registry::ue_ui::is_widget_active_in_viewport(g, owner)
+                && !crate::ui_core::registry::ue_ui::is_widget_active_in_viewport(g, owner)
             {
                 return true;
             }
@@ -2511,13 +2511,13 @@ unsafe fn refresh_injected_native_buttons(g: &EngineGlobals, st: &mut UiState) {
 }
 
 unsafe fn try_inject_pause_menu(g: &EngineGlobals, st: &mut UiState) {
-    if crate::sync::is_local_loading_screen() {
+    if crate::world_state::is_local_loading_screen() {
         return;
     }
     refresh_injected_native_buttons(g, st);
     let pauses: Vec<*mut UObject> = ue_bridge::find_live_objects_by_class(g, "Widget_Pause_C")
         .into_iter()
-        .filter(|&w| crate::ui::registry::ue_ui::is_widget_active_in_viewport(g, w))
+        .filter(|&w| crate::ui_core::registry::ue_ui::is_widget_active_in_viewport(g, w))
         .collect();
     st.pause_menu_detected = !pauses.is_empty();
     let Some(world) = ue_bridge::get_live_gworld(g) else { return };
@@ -2527,7 +2527,7 @@ unsafe fn try_inject_pause_menu(g: &EngineGlobals, st: &mut UiState) {
         let pause_weak = ue_bridge::make_weak(g, pause_widget);
         if pause_weak.is_explicitly_null()
             || st.registry.injected_pause_widgets.contains(&pause_weak)
-            || !crate::ui::pause_config::is_pause_menu_multiplayer_injected(pause_weak)
+            || !crate::ui_core::pause_coordinator::is_pause_controls_ready(pause_widget as usize)
         {
             continue;
         }
@@ -2555,13 +2555,31 @@ unsafe fn try_inject_pause_menu(g: &EngineGlobals, st: &mut UiState) {
         };
         let base_col = linear_color(COLOR_SUCCESS_MINT, Some(1.0));
         let shadow_col = darken_linear(base_col, 0.55);
-        if ue_bridge::add_child_to_panel(g, parent_panel, new_btn).is_some() {
+        if let Some(slot) = ue_bridge::add_child_to_panel(g, parent_panel, new_btn) {
+            let vp_h = crate::ui_core::registry::ue_ui::get_viewport_size(g, pc)
+                .map(|s| s[1] as i32)
+                .unwrap_or(1080);
+            let (applied_sz, ref_sz, slot_pad) =
+                crate::ui_core::pause_coordinator::configure_pause_button_slot(
+                    g, ref_btn, slot, vp_h,
+                );
+            logger::info(
+                "REMAP_UI",
+                &format!(
+                    "pause_slot_configured btn=controls vp_h={vp_h} pad_top={slot_pad} size=({:.2},rule={}) ref_size={ref_sz:?}",
+                    applied_sz.value, applied_sz.size_rule
+                ),
+            );
             // Apply label (ButtonText + TextWidget) and colors AFTER AddChild so PreConstruct respects them.
             let _ = ue_bridge::set_button_label(g, new_btn, "controls", Some(COLOR_TEXT_ESPRESSO));
             ue_bridge::set_button_colors(g, new_btn, base_col, shadow_col);
+            crate::ui_core::pause_coordinator::compact_pause_menu_layout(
+                g, pause_widget, parent_panel, ref_btn, vp_h,
+            );
             let btn_weak = ue_bridge::make_weak(g, new_btn);
             st.registry.register(btn_weak, ModWidgetRole::PauseControlsButton);
             st.registry.injected_pause_widgets.push(pause_weak);
+            crate::ui_core::pause_coordinator::mark_controls_injected(pause_widget as usize);
             st.injected_native_buttons.push(InjectedNativeButton {
                 btn: btn_weak,
                 owner_widget: pause_weak,
@@ -2569,7 +2587,7 @@ unsafe fn try_inject_pause_menu(g: &EngineGlobals, st: &mut UiState) {
                 label: "controls",
                 base: base_col,
                 shadow: shadow_col,
-                style_cache: crate::ui::registry::ButtonStyleCache::recorded(
+                style_cache: crate::ui_core::registry::ButtonStyleCache::recorded(
                     new_btn as usize,
                     "controls",
                     base_col,
@@ -2586,11 +2604,16 @@ unsafe fn try_inject_pause_menu(g: &EngineGlobals, st: &mut UiState) {
     }
 }
 
+/// Formats the Controls remapper footer hint using the active edition data directory.
+pub fn controls_footer_hint_for_dir(data_dir: &str) -> String {
+    format!("{data_dir}/controls.toml | Flight, Hide HUD & Deco Picker in Community Patch")
+}
+
 /// Immediately runs `Widget_Pause_C` `"controls"` injection on the game thread right after
-/// `ui::pause_config` appends `"multiplayer"`, keeping bottom button order 100% deterministic
-/// (`multiplayer` followed by `controls`) on both Host and Guest in the same frame.
+/// `ui_core::pause_coordinator` orders injected entries deterministically
+/// (`community patch` followed by `controls`).
 pub fn try_inject_pause_menu_now(g: &EngineGlobals) {
-    if crate::sync::is_local_loading_screen() {
+    if crate::world_state::is_local_loading_screen() {
         return;
     }
     if let Ok(mut st) = ui_lock().lock() {
@@ -2601,7 +2624,7 @@ pub fn try_inject_pause_menu_now(g: &EngineGlobals) {
 }
 
 unsafe fn try_inject_controls_tab(g: &EngineGlobals, st: &mut UiState) {
-    if crate::sync::is_local_loading_screen() {
+    if crate::world_state::is_local_loading_screen() {
         return;
     }
     let tabs = ue_bridge::find_live_objects_by_class(g, "UI_TabBody_Controls_C");
@@ -2650,7 +2673,7 @@ unsafe fn try_inject_controls_tab(g: &EngineGlobals, st: &mut UiState) {
                         label: "customize controls & keybinds...",
                         base: base_col,
                         shadow: shadow_col,
-                        style_cache: crate::ui::registry::ButtonStyleCache::recorded(
+                        style_cache: crate::ui_core::registry::ButtonStyleCache::recorded(
                             open_btn as usize,
                             "customize controls & keybinds...",
                             base_col,
@@ -3186,11 +3209,11 @@ unsafe fn build_remapper_modal_tree(
         if let Some(slot) =
             ue_bridge::add_child_to_canvas(g, root_canvas, scrim, 0.0, 0.0, 1920.0, 1080.0)
         {
-            let _ = crate::ui::registry::ue_ui::set_canvas_slot_full_stretch(g, slot);
+            let _ = crate::ui_core::registry::ue_ui::set_canvas_slot_full_stretch(g, slot);
         }
     }
     let design_canvas =
-        crate::ui::registry::ue_ui::wrap_design_canvas_scale_to_fit(g, widget_tree, root_canvas);
+        crate::ui_core::registry::ue_ui::wrap_design_canvas_scale_to_fit(g, widget_tree, root_canvas);
     if let Some(bg_img) = ue_bridge::construct_widget_in_tree(g, widget_tree, "/Script/UMG.Image") {
         if let Some(tex) = ue_bridge::ensure_rooted_texture(
             g,
@@ -3209,9 +3232,9 @@ unsafe fn build_remapper_modal_tree(
         return;
     };
     let _ = ue_bridge::add_child_to_canvas(g, design_canvas, inner, 70.0, 40.0, 1780.0, 1000.0);
-    if let Some(sz) = crate::ui::registry::ue_ui::get_viewport_size(g, pc) {
-        let sc = crate::ui::registry::ue_ui::get_viewport_scale(g, world);
-        crate::ui::registry::record_viewport_metrics(sz[0], sz[1], sc);
+    if let Some(sz) = crate::ui_core::registry::ue_ui::get_viewport_size(g, pc) {
+        let sc = crate::ui_core::registry::ue_ui::get_viewport_scale(g, world);
+        crate::ui_core::registry::record_viewport_metrics(sz[0], sz[1], sc);
     }
     st.handles.inner_canvas = ue_bridge::make_weak(g, inner);
 
@@ -3443,10 +3466,11 @@ unsafe fn build_remapper_modal_tree(
     }
 
     if let Some(hint) = ue_bridge::construct_widget_in_tree(g, widget_tree, "/Script/UMG.TextBlock") {
+        let hint_text = controls_footer_hint_for_dir(crate::bridge::host_bridge().data_dir_name());
         ue_bridge::style_text_block(
             g,
             hint,
-            "Saved to CoopMod/controls.toml  •  Solo user_0.sav stays untouched",
+            &hint_text,
             COLOR_TEXT_SUBTITLE,
             11.5,
             false,
@@ -3651,7 +3675,7 @@ unsafe fn build_remapper_modal_tree(
         st.handles.static_modal_buttons.push(vis);
     }
     // Crisp v1.0.0 release badge centered cleanly in the open footer bay (X=996..1216, garland-safe)
-    crate::ui::registry::ue_ui::add_version_badge(
+    crate::ui_core::registry::ue_ui::add_version_badge(
         g,
         widget_tree,
         inner,
@@ -3659,7 +3683,7 @@ unsafe fn build_remapper_modal_tree(
         853.0,
         220.0,
         32.0,
-        &format!("LUTT-Coop v{MOD_VERSION}"),
+        &format!("Community Patch v{}", mod_version()),
     );
     if let Some(vis) = add_modal_button(
         g,
@@ -3682,7 +3706,7 @@ unsafe fn build_remapper_modal_tree(
 }
 
 unsafe fn mount_remapper_modal(g: &EngineGlobals, st: &mut UiState) {
-    if crate::sync::is_local_loading_screen() {
+    if crate::world_state::is_local_loading_screen() {
         st.visuals_dirty = true;
         return;
     }
@@ -3702,7 +3726,7 @@ unsafe fn mount_remapper_modal(g: &EngineGlobals, st: &mut UiState) {
     // Reset handle tables before constructing a fresh modal.
     st.registry.clear_modal_entries();
     st.handles = LiveModalHandles::default();
-    crate::ui::wake_main_menu_and_sync(g, false);
+    crate::ui_core::wake_main_menu_and_sync(g, false);
 
     // Bypass BP_UI_Manager_C::PushMenuF completely and mount directly via a plain
     // /Script/UMG.UserWidget + AddToViewport(100) + RemoveFromParent(). Calling PushMenuF
@@ -3762,12 +3786,12 @@ unsafe fn dismiss_reset_confirm_prompt(g: Option<&EngineGlobals>, st: &mut UiSta
 
 unsafe fn push_reset_confirm_prompt(g: &EngineGlobals, st: &mut UiState) {
     dismiss_reset_confirm_prompt(Some(g), st);
-    if crate::sync::is_local_loading_screen() {
+    if crate::world_state::is_local_loading_screen() {
         return;
     }
     let Some(world) = ue_bridge::get_live_gworld(g) else { return };
     let Some(pc) = ue_bridge::get_primary_player_controller(g, world) else { return };
-    let Some(dlg) = crate::ui::registry::ue_ui::mount_night_sky_confirm_dialog(
+    let Some(dlg) = crate::ui_core::registry::ue_ui::mount_night_sky_confirm_dialog(
         g,
         world,
         pc,
@@ -3809,12 +3833,12 @@ unsafe fn unmount_remapper_modal(g: &EngineGlobals, st: &mut UiState) {
     st.capture_state = CaptureState::Inactive;
     CAPTURE_ACTIVE_FLAG.store(false, Ordering::Release);
     let _ = crate::input::accessibility::flush_pressed_keys_on_modal_close(Some(g));
-    crate::ui::wake_main_menu_and_sync(g, true);
+    crate::ui_core::wake_main_menu_and_sync(g, true);
     logger::info("REMAP_UI", &format!("modal_closed via={close_method} mounted_via={mounted_via}"));
 }
 
 unsafe fn update_remapper_modal_visuals(g: &EngineGlobals, st: &mut UiState) {
-    if crate::sync::is_local_loading_screen() {
+    if crate::world_state::is_local_loading_screen() {
         return;
     }
     let Some(modal) = ue_bridge::resolve_weak(g, st.handles.modal_root) else {
@@ -4093,7 +4117,7 @@ fn apply_captured_key(slot: ActionSlot, new_key: String, g: Option<&EngineGlobal
                 st.highlight_mode = DiagramHighlightMode::Conflict;
                 st.conflict_key = Some(new_key.clone());
                 let key_lbl = format_key_badge(&new_key, st.active_diagram);
-                st.status_banner = format!("'{key_lbl}' bound to {other_name} — Swap or Cancel");
+                st.status_banner = format!("'{key_lbl}' bound to {other_name} - Swap or Cancel");
                 st.capture_state = CaptureState::PendingConflict {
                     target_slot: slot,
                     new_key,
@@ -4652,7 +4676,7 @@ fn dispatch_ui_action(action: UiAction, globals: Option<&EngineGlobals>) {
 }
 
 // ---------------------------------------------------------------------------
-// Public interface used by input/mod.rs and rpc.rs
+// Public interface used by input/mod.rs and host RPC
 // ---------------------------------------------------------------------------
 
 pub fn init(globals: &'static EngineGlobals) {
@@ -4682,7 +4706,7 @@ pub fn shutdown() {
 }
 
 pub fn on_game_tick(delta_seconds: f32) {
-    let dt = crate::sync::sanitize_dt(delta_seconds, 0.1);
+    let dt = crate::world_state::sanitize_dt(delta_seconds, 0.1);
     UI_LIVE_TICKS.fetch_add(1, Ordering::Relaxed);
     MOD_ROW_INTERACTION_ACTIVE.store(false, Ordering::Release);
 
@@ -4706,12 +4730,21 @@ pub fn on_game_tick(delta_seconds: f32) {
             unsafe { ue_bridge::resolve_weak(g, *weak) }
         });
         match resolved {
-            Some(btn_ptr) => match unsafe { crate::ui::invoke_hooked_button_click(g, btn_ptr) } {
-                Ok(_) => click_replies.push(tx),
-                Err(e) => {
-                    let _ = tx.send(Err(e));
+            Some(btn_ptr) => {
+                let res = unsafe {
+                    crate::ui_qol::qa_driver::fire_real_process_event(
+                        g,
+                        btn_ptr,
+                        &["HandleButtonClicked", "BP_OnClicked", "OnClicked"],
+                    )
+                };
+                match res {
+                    Ok(_) => click_replies.push(tx),
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
                 }
-            },
+            }
             None => {
                 let _ = tx.send(Err(format!(
                     "no live mounted remapper button matched role='{role_query}'"
@@ -4780,14 +4813,14 @@ pub fn on_game_tick(delta_seconds: f32) {
         )
     };
 
-    if should_scan && !crate::sync::is_local_loading_screen() {
+    if should_scan && !crate::world_state::is_local_loading_screen() {
         unsafe {
-            if let Some(world) = crate::ui::registry::ue_ui::get_live_gworld(g) {
-                if let Some(pc) = crate::ui::registry::ue_ui::get_primary_player_controller(g, world)
+            if let Some(world) = crate::ui_core::registry::ue_ui::get_live_gworld(g) {
+                if let Some(pc) = crate::ui_core::registry::ue_ui::get_primary_player_controller(g, world)
                 {
-                    if let Some(sz) = crate::ui::registry::ue_ui::get_viewport_size(g, pc) {
-                        let sc = crate::ui::registry::ue_ui::get_viewport_scale(g, world);
-                        crate::ui::registry::record_viewport_metrics(sz[0], sz[1], sc);
+                    if let Some(sz) = crate::ui_core::registry::ue_ui::get_viewport_size(g, pc) {
+                        let sc = crate::ui_core::registry::ue_ui::get_viewport_scale(g, world);
+                        crate::ui_core::registry::record_viewport_metrics(sz[0], sz[1], sc);
                     }
                 }
             }
@@ -4800,7 +4833,7 @@ pub fn on_game_tick(delta_seconds: f32) {
         }
     }
 
-    if modal_open && !crate::sync::is_local_loading_screen() {
+    if modal_open && !crate::world_state::is_local_loading_screen() {
         let mut esc_action: Option<UiAction> = None;
         if !is_listening {
             if let Ok(mut st) = ui_lock().lock() {
@@ -4808,8 +4841,8 @@ pub fn on_game_tick(delta_seconds: f32) {
                     ue_bridge::get_live_gworld(g)
                         .and_then(|w| ue_bridge::get_primary_player_controller(g, w))
                         .is_some_and(|pc| {
-                            crate::ui::registry::ue_ui::is_input_key_down(g, pc, "Escape")
-                                || crate::ui::registry::ue_ui::is_input_key_down(
+                            crate::ui_core::registry::ue_ui::is_input_key_down(g, pc, "Escape")
+                                || crate::ui_core::registry::ue_ui::is_input_key_down(
                                     g,
                                     pc,
                                     "Gamepad_FaceButton_Right",
@@ -4842,7 +4875,7 @@ pub fn on_game_tick(delta_seconds: f32) {
                 unsafe { update_remapper_modal_visuals(g, &mut st) };
             }
         }
-    } else if crate::sync::is_local_loading_screen() {
+    } else if crate::world_state::is_local_loading_screen() {
         if let Ok(mut st) = ui_lock().lock() {
             if st.capture_state == CaptureState::PendingResetConfirm {
                 unsafe { dismiss_reset_confirm_prompt(Some(g), &mut st) };
@@ -4998,7 +5031,7 @@ pub fn on_process_event(obj: *mut c_void, func: *mut c_void, parms: *mut c_void)
             if !should_accept_live_hover(
                 &st.capture_state,
                 st.highlight_mode,
-                crate::win32::is_current_process_foreground(),
+                crate::runtime::win32::is_current_process_foreground(),
             ) {
                 return false;
             }
@@ -5089,7 +5122,7 @@ pub fn on_process_event(obj: *mut c_void, func: *mut c_void, parms: *mut c_void)
             }
             let obj_idx = unsafe { (*obj_ptr).internal_index };
             let tick = UI_LIVE_TICKS.load(Ordering::Relaxed);
-            let now_ms = crate::sync::catalog::now_unix_ms();
+            let now_ms = crate::world_state::now_unix_ms();
             if !st.click_dedup.should_accept(obj_idx, tick, now_ms) {
                 return false;
             }
@@ -5149,6 +5182,30 @@ pub fn on_controls_changed() {
         st.visuals_dirty = true;
         st.pending_cmds.push_back(PendingUiCommand::RefreshVisuals);
     }
+}
+
+pub fn qa_list_buttons() -> serde_json::Value {
+    let g = UI_GLOBALS.get().copied();
+    let Ok(st) = ui_lock().lock() else {
+        return serde_json::json!({"error": "ui_lock poisoned"});
+    };
+    let mut items = Vec::new();
+    for (&obj_idx, (weak, role)) in &st.registry.entries {
+        let alive = g.is_some_and(|gg| unsafe { ue_bridge::resolve_weak(gg, *weak).is_some() });
+        items.push(serde_json::json!({
+            "obj_idx": obj_idx,
+            "role": format!("{role:?}"),
+            "alive": alive,
+        }));
+    }
+    serde_json::json!({
+        "modal_open": st.modal_open,
+        "active_category": format!("{:?}", st.active_category),
+        "capture_state": format!("{:?}", st.capture_state),
+        "status_banner": st.status_banner,
+        "count": items.len(),
+        "buttons": items,
+    })
 }
 
 pub fn click_remap_widget(role: &str) -> Result<String, String> {
@@ -5391,7 +5448,7 @@ pub fn snapshot_ui_json() -> String {
         Some(v) => json_str(v),
         None => "null".to_string(),
     };
-    let (vp_size, vp_scale, vram_texs) = crate::ui::registry::snapshot_hidpi_telemetry();
+    let (vp_size, vp_scale, vram_texs) = crate::ui_core::registry::snapshot_hidpi_telemetry();
     let vp_size_json = match vp_size {
         Some([w, h]) => format!("[{w:.1},{h:.1}]"),
         None => "null".to_string(),
@@ -5500,9 +5557,9 @@ pub fn snapshot_ui_json() -> String {
 }
 
 // Share the single crate-wide global UI/Input test mutex so debug & release parallel test runs
-// across `input/mod.rs`, `input/remap_ui.rs`, `ui/mod.rs`, and `rpc.rs` are 100% deterministic.
+// across `input/mod.rs`, `input/remap_ui.rs`, `ui/mod.rs`, and `host RPC` are 100% deterministic.
 #[cfg(test)]
-pub(crate) use crate::ui::COOP_UI_TEST_MUTEX as UI_TEST_MUTEX;
+pub(crate) use crate::ui_core::UI_TEST_MUTEX as UI_TEST_MUTEX;
 
 #[cfg(test)]
 mod tests {
@@ -5651,7 +5708,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_rpc_and_snapshot_json_roundtrip() {
+    fn preview_and_snapshot_json_roundtrip() {
         let _guard = UI_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let open = open_remapper_modal().unwrap();
         assert!(open.contains("open_queued"));
@@ -5910,7 +5967,7 @@ mod tests {
             Some("Gamepad_FaceButton_Right"),
             false,
         );
-        assert_eq!(switch_conflict, "conflict: ZR <-> A — Swap or Cancel");
+        assert_eq!(switch_conflict, "conflict: ZR <-> A - Swap or Cancel");
         assert!(!switch_conflict.contains("Gamepad_"));
 
         let kbm_mirror = format_preview_status_banner(
@@ -5982,7 +6039,7 @@ mod tests {
             );
         }
 
-        // 4. Live RPC preview roundtrip produces formatted badge in JSON status_banner
+        // 4. Live control preview roundtrip produces formatted badge in JSON status_banner
         let _ = set_ui_preview_state(
             Some("xbox"),
             Some("Movement"),
@@ -6108,7 +6165,7 @@ mod tests {
             "expected Xbox [A] callout before switch: {snap_xb}"
         );
 
-        // 1. Controls-changed path (e.g. RPC set_prompt_platform("playstation") -> on_controls_changed)
+        // 1. Controls-changed path (e.g. control set_prompt_platform("playstation") -> on_controls_changed)
         crate::input::set_prompt_platform(PromptPlatform::PlayStation).unwrap();
         on_controls_changed();
         let snap_ps = snapshot_ui_json();
@@ -6151,7 +6208,7 @@ mod tests {
     }
 
     #[test]
-    fn bug_live_03_05_06_08_hover_gate_conflict_buttons_friendly_swap_and_scrim() {
+    fn hover_gate_conflict_buttons_friendly_swap_and_scrim() {
         let jump_slot = ActionSlot::new(ImcContext::HolidayDefault, "IA_Jump_H", "kbm", DeviceSlot::Kbm);
         let listening = CaptureState::Listening {
             target_slot: jump_slot.clone(),

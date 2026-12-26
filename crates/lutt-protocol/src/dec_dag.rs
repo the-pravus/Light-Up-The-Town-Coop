@@ -235,6 +235,14 @@ impl ZoneDecDag {
                     return Err(DecDagError::InvalidFloat);
                 }
                 let mut clean = record.clone();
+                if let Some(rgb) = clean.bulb_rgb {
+                    clean.bulb_rgb = Some(crate::sanitize_bulb_rgb(rgb).ok_or(DecDagError::InvalidFloat)?);
+                }
+                if let Some(spacing) = clean.bulb_spacing_cm {
+                    clean.bulb_spacing_cm = Some(
+                        crate::sanitize_bulb_spacing_cm(spacing).ok_or(DecDagError::InvalidFloat)?,
+                    );
+                }
                 if !clean.parent_guid.is_zero() && self.tombstones.contains(&clean.parent_guid) {
                     clean.parent_guid = Guid::ZERO;
                 }
@@ -295,6 +303,23 @@ impl ZoneDecDag {
                     return Err(DecDagError::InvalidFloat);
                 }
                 self.apply_adjustment_inner(guid, *kind, data.clone())?;
+            }
+            DecEditOp::SetBulbMeta { bulb_rgb, bulb_spacing_cm } => {
+                let clean_rgb = match bulb_rgb {
+                    Some(rgb) => Some(crate::sanitize_bulb_rgb(*rgb).ok_or(DecDagError::InvalidFloat)?),
+                    None => None,
+                };
+                let clean_spacing = match bulb_spacing_cm {
+                    Some(s) => Some(crate::sanitize_bulb_spacing_cm(*s).ok_or(DecDagError::InvalidFloat)?),
+                    None => None,
+                };
+                let entry = self.records.get_mut(&guid).ok_or(DecDagError::NotFound(guid))?;
+                if let Some(rgb) = clean_rgb {
+                    entry.bulb_rgb = Some(rgb);
+                }
+                if let Some(spacing) = clean_spacing {
+                    entry.bulb_spacing_cm = Some(spacing);
+                }
             }
         }
 
@@ -494,6 +519,8 @@ fn record_floats_finite(r: &DecorationRecord) -> bool {
             .iter()
             .all(|p| p.iter().all(|v| v.is_finite()))
         && r.adjustments.values().all(adjustment_floats_finite)
+        && r.bulb_rgb.is_none_or(|rgb| rgb.iter().all(|v| v.is_finite()))
+        && r.bulb_spacing_cm.is_none_or(|s| s.is_finite())
 }
 
 /// Echo-safe tolerance comparison (position/length/particles `1.0 cm`, quaternion/scale `0.01`)
@@ -504,6 +531,8 @@ pub fn records_equivalent(a: &DecorationRecord, b: &DecorationRecord) -> bool {
         || a.style_path != b.style_path
         || a.parent_guid != b.parent_guid
         || a.icicle_variant != b.icicle_variant
+        || a.bulb_rgb.is_some() != b.bulb_rgb.is_some()
+        || a.bulb_spacing_cm.is_some() != b.bulb_spacing_cm.is_some()
         || a.adjustments != b.adjustments
         || a.particle_positions.len() != b.particle_positions.len()
     {
@@ -520,7 +549,17 @@ pub fn records_equivalent(a: &DecorationRecord, b: &DecorationRecord) -> bool {
         .iter()
         .zip(&b.particle_positions)
         .all(|(pa, pb)| (0..3).all(|i| (pa[i] - pb[i]).abs() <= 1.0));
-    pos_ok && rot_ok && scale_ok && curve_ok
+    let rgb_ok = match (a.bulb_rgb, b.bulb_rgb) {
+        (Some(ra), Some(rb)) => (0..3).all(|i| (ra[i] - rb[i]).abs() <= 0.005),
+        (None, None) => true,
+        _ => false,
+    };
+    let spacing_ok = match (a.bulb_spacing_cm, b.bulb_spacing_cm) {
+        (Some(sa), Some(sb)) => (sa - sb).abs() <= 0.1,
+        (None, None) => true,
+        _ => false,
+    };
+    pos_ok && rot_ok && scale_ok && curve_ok && rgb_ok && spacing_ok
 }
 
 /// Cross-player `CommandPattern` Undo guard: prunes any local command-stack entries referencing

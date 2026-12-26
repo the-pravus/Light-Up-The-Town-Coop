@@ -2,8 +2,12 @@
 //! `FWeakObjectPtr`, `FNamePool`, `FMemory`, `FProperty` reflection,
 //! `ImportBufferAsTexture2D`, and MinHook core hooks for Light Up The Town.
 
+pub mod achievements_ue;
 pub mod aob;
 pub mod aob_table;
+pub mod audio_ue;
+pub mod camera_ue;
+pub mod cvar;
 pub mod fname;
 pub mod hooks;
 pub mod input_ui;
@@ -12,6 +16,7 @@ pub mod reflection;
 pub mod texture;
 pub mod types;
 pub mod uobject;
+pub mod user_settings;
 
 pub use aob::{
     is_critical_symbol_name, scan_all_symbols, scan_pe_bytes, scan_specs_in_text, AobEntry,

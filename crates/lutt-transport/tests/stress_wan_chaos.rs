@@ -344,6 +344,8 @@ fn make_decoration(zone_tag: u8, idx: u32, parent_guid: Guid) -> DecorationRecor
         ],
         rendered_mesh_scale: [1.0, 1.0, 1.0],
         icicle_variant: if idx % 5 == 0 { Some((idx % 3) as u8) } else { None },
+        bulb_rgb: None,
+        bulb_spacing_cm: None,
     }
 }
 

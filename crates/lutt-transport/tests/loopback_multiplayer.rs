@@ -149,6 +149,8 @@ fn loopback_2_peers_handshake_channels_chunked_blob_ping_shutdown() {
                 particle_positions: vec![[100.0, 200.0, 300.0], [400.0, 200.0, 300.0]],
                 rendered_mesh_scale: [1.0, 1.0, 1.0],
                 icicle_variant: None,
+                bulb_rgb: None,
+                bulb_spacing_cm: None,
             },
             is_throw: true,
         },

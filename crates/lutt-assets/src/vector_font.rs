@@ -4,7 +4,7 @@
 pub type StrokeSeg = (f32, f32, f32, f32);
 
 /// Converts a UE5 `FKey` name (e.g. `"Up"`, `"SpaceBar"`, `"NumPadEight"`) or short text
-/// into a crisp 1–4 character keycap label suitable for runtime rasterization.
+/// into a crisp 1-4 character keycap label suitable for runtime rasterization.
 pub fn normalize_keycap_label(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

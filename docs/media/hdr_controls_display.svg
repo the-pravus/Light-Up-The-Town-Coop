@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 96" width="960" height="96" role="img" aria-labelledby="title desc">
+  <title id="title">Controls, Displays &amp; Sync</title>
+  <desc id="desc">134-action Night-Sky remapper, 4 hardware diagrams, HiDPI/ultrawide scaling, and full gameplay sync</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="55%" stop-color="#172342"/>
+      <stop offset="100%" stop-color="#1e2749"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#93c5fd"/>
+      <stop offset="50%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.08" cy="0.5" r="0.38">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#60a5fa" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="starGlow" cx="0.88" cy="0.45" r="0.22">
+      <stop offset="0%" stop-color="#c7d2fe" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#c7d2fe" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="1" y="1" width="958" height="94" rx="16" fill="url(#bg)" stroke="#334155" stroke-width="1.5"/>
+  <rect x="1" y="1" width="958" height="94" rx="16" fill="url(#glow)"/>
+  <rect x="1" y="1" width="958" height="94" rx="16" fill="url(#starGlow)"/>
+  <line x1="20" y1="2.2" x2="940" y2="2.2" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1"/>
+  <rect x="16" y="18" width="6" height="60" rx="3" fill="url(#accent)"/>
+  <text x="42" y="47" fill="#fdf8e6" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="30" font-weight="700" letter-spacing="-0.3">Controls, Displays &amp; Sync</text>
+  <text x="42" y="72" fill="#c7d2fe" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="500" letter-spacing="0.15">134-action Night-Sky remapper, 4 hardware diagrams, HiDPI/ultrawide scaling, and full gameplay sync</text>
+  <g fill="#c7d2fe" opacity="0.9">
+    <path d="M902 25 L904.6 33.4 L913 36 L904.6 38.6 L902 47 L899.4 38.6 L891 36 L899.4 33.4 Z"/>
+    <path d="M867 52 L869 57.5 L874.5 59.5 L869 61.5 L867 67 L865 61.5 L859.5 59.5 L865 57.5 Z" opacity="0.72"/>
+    <path d="M927 56 L928.2 59.3 L931.5 60.5 L928.2 61.7 L927 65 L925.8 61.7 L922.5 60.5 L925.8 59.3 Z" opacity="0.58"/>
+    <circle cx="852" cy="32" r="1.7" opacity="0.52"/>
+    <circle cx="932" cy="27" r="1.4" opacity="0.5"/>
+  </g>
+</svg>

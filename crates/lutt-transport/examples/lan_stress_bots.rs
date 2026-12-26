@@ -458,6 +458,8 @@ fn build_bot_decoration(
             particle_positions: vec![start, mid, end],
             rendered_mesh_scale: [1.0, 1.0, 1.0],
             icicle_variant: None,
+            bulb_rgb: None,
+            bulb_spacing_cm: None,
         };
         (rec, true)
     } else if kind == 3 {
@@ -477,6 +479,8 @@ fn build_bot_decoration(
             particle_positions: Vec::new(),
             rendered_mesh_scale: [1.0, 1.0, 1.0],
             icicle_variant: None,
+            bulb_rgb: None,
+            bulb_spacing_cm: None,
         };
         (rec, false)
     } else {
@@ -496,6 +500,8 @@ fn build_bot_decoration(
             particle_positions: Vec::new(),
             rendered_mesh_scale: [1.0, 1.0, 1.0],
             icicle_variant: None,
+            bulb_rgb: None,
+            bulb_spacing_cm: None,
         };
         (rec, false)
     }
@@ -1009,7 +1015,8 @@ impl BotClient {
                             }
                             DecEditOp::ApplyAdjustment { .. }
                             | DecEditOp::RefineCurve { .. }
-                            | DecEditOp::Delete { .. } => {
+                            | DecEditOp::Delete { .. }
+                            | DecEditOp::SetBulbMeta { .. } => {
                                 if let Some(sent_at) = self.pending_edit_rtt.remove(&guid) {
                                     self.commit_rtts_ms
                                         .push(sent_at.elapsed().as_secs_f64() * 1000.0);
@@ -1248,6 +1255,8 @@ impl BotClient {
                 particle_positions: Vec::new(),
                 rendered_mesh_scale: [1.0, 1.0, 1.0],
                 icicle_variant: None,
+                bulb_rgb: None,
+                bulb_spacing_cm: None,
             };
             self.sent_guids.insert(guid, false);
             self.pending_upsert_rtt.insert(guid, Instant::now());

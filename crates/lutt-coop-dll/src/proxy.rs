@@ -89,28 +89,31 @@ fn load_real_winhttp() -> usize {
 
 #[no_mangle]
 pub extern "C" fn lutt_resolve_winhttp_slot(slot: usize) -> usize {
-    if slot >= WINHTTP_EXPORT_COUNT {
-        return 0;
-    }
-    let cached = LUTT_WINHTTP_TARGETS[slot].load(Ordering::Acquire);
-    if cached != 0 {
-        return cached;
-    }
-    let hmod = *REAL_WINHTTP.get_or_init(load_real_winhttp);
-    if hmod == 0 {
-        return 0;
-    }
-    let proc_ptr = unsafe {
-        GetProcAddress(
-            hmod as HMODULE,
-            WINHTTP_EXPORT_CNAMES[slot].as_ptr() as *const i8,
-        )
-    };
-    let addr = proc_ptr as usize;
-    if addr != 0 {
-        LUTT_WINHTTP_TARGETS[slot].store(addr, Ordering::Release);
-    }
-    addr
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if slot >= WINHTTP_EXPORT_COUNT {
+            return 0;
+        }
+        let cached = LUTT_WINHTTP_TARGETS[slot].load(Ordering::Acquire);
+        if cached != 0 {
+            return cached;
+        }
+        let hmod = *REAL_WINHTTP.get_or_init(load_real_winhttp);
+        if hmod == 0 {
+            return 0;
+        }
+        let proc_ptr = unsafe {
+            GetProcAddress(
+                hmod as HMODULE,
+                WINHTTP_EXPORT_CNAMES[slot].as_ptr() as *const i8,
+            )
+        };
+        let addr = proc_ptr as usize;
+        if addr != 0 {
+            LUTT_WINHTTP_TARGETS[slot].store(addr, Ordering::Release);
+        }
+        addr
+    }))
+    .unwrap_or(0)
 }
 
 /// Eagerly resolve all 70 System32 `winhttp.dll` targets (call OUTSIDE loader lock).

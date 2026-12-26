@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone pure-Python Win64 PE export & import validator for `winhttp.dll`.
-
-Verifies that a built `winhttp.dll` proxy matches the 70 named exports and ordinals
-in `crates/lutt-coop-dll/winhttp.def`, confirms every exported name exists in
-System32 `winhttp.dll`, checks exact ordinals when System32 also has 70 exports,
-and verifies zero forbidden DLLs or focus-stealing Win32 imports.
-"""
+"""Standalone pure-Python Win64 PE export & import auditor for `winhttp.dll`."""
 from __future__ import annotations
 
 import argparse
@@ -17,26 +11,40 @@ import struct
 import sys
 from typing import Any
 
-SYSTEM32_WINHTTP = pathlib.Path(
-    os.environ.get("SystemRoot", r"C:\Windows")
-) / "System32" / "winhttp.dll"
-
-DEFAULT_WINHTTP_DEF = (
-    pathlib.Path(__file__).resolve().parent.parent
-    / "crates"
-    / "lutt-coop-dll"
-    / "winhttp.def"
+SYSTEM32_WINHTTP = (
+    pathlib.Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    / "System32"
+    / "winhttp.dll"
 )
 
-FORBIDDEN_IMPORT_DLLS = {
+BASE_FORBIDDEN_DLLS = {
     "steam_api64.dll",
     "gameoverlayrenderer64.dll",
 }
 
-FORBIDDEN_FOCUS_IMPORTS = {
+FORBIDDEN_IMPORTS = {
     "SetForegroundWindow",
     "AllowSetForegroundWindow",
     "BringWindowToTop",
+    "SetWindowsHookExA",
+    "SetWindowsHookExW",
+    "GetAsyncKeyState",
+    "WriteProcessMemory",
+    "CreateRemoteThread",
+    "SetProcessInformation",
+}
+
+EDITION_RULES = {
+    "solo": {
+        "max_bytes": 18 * 1024 * 1024,
+        "marker_prefix": b"LUTT_MOD_EDITION=community_patch:",
+        "extra_forbidden_dlls": {"ws2_32.dll"},
+    },
+    "coop": {
+        "max_bytes": 24 * 1024 * 1024,
+        "marker_prefix": b"LUTT_MOD_EDITION=coop:",
+        "extra_forbidden_dlls": set(),
+    },
 }
 
 
@@ -78,7 +86,7 @@ class PeImage:
         return self.data[off:end].decode("ascii", errors="replace")
 
     def exports(self) -> dict[str, Any]:
-        exp_rva, _exp_size = self.data_dir(0)
+        exp_rva, exp_size = self.data_dir(0)
         if exp_rva == 0:
             return {"count": 0, "named": 0, "unnamed": 0, "entries": []}
         eoff = self.rva_to_off(exp_rva)
@@ -145,71 +153,136 @@ class PeImage:
                 result.setdefault(dll, []).extend(funcs)
                 off += 20
 
+        # Also inspect delay-load import directory (index 13)
         delay_rva, _ = self.data_dir(13)
         if delay_rva != 0:
             off = self.rva_to_off(delay_rva)
             while True:
-                _attrs, name_rva = struct.unpack_from("<II", self.data, off)
+                _attrs, name_rva, _hmod, _iat, int_rva = struct.unpack_from(
+                    "<IIIII", self.data, off
+                )
                 if name_rva == 0:
                     break
                 dll = self.read_cstr(name_rva).lower()
-                result.setdefault(f"delay:{dll}", [])
+                funcs = []
+                if int_rva:
+                    try:
+                        toff = self.rva_to_off(int_rva)
+                        while True:
+                            val = struct.unpack_from("<Q", self.data, toff)[0]
+                            if val == 0:
+                                break
+                            if val & (1 << 63):
+                                funcs.append(f"#{val & 0xFFFF}")
+                            else:
+                                funcs.append(self.read_cstr(int(val & 0x7FFFFFFF) + 2))
+                            toff += 8
+                    except ValueError:
+                        pass
+                result.setdefault(f"delay:{dll}", []).extend(funcs)
                 off += 32
         return result
 
 
+_DEF_EXPORT_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*[A-Za-z_][A-Za-z0-9_]*)?\s+@(\d+)\b"
+)
+
+
+def find_default_def(edition: str) -> pathlib.Path | None:
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    preferred = "lutt-coop-dll" if edition == "coop" else "lutt-patch-dll"
+    for crate in (preferred, "lutt-coop-dll", "lutt-patch-dll"):
+        cand = repo_root / "crates" / crate / "winhttp.def"
+        if cand.is_file():
+            return cand
+    return None
+
+
 def parse_def_exports(def_path: pathlib.Path) -> list[tuple[int, str]]:
-    """Parse `(ordinal, export_name)` pairs from a MSVC `.def` file sorted by ordinal."""
-    in_exports = False
     pairs: list[tuple[int, str]] = []
-    line_re = re.compile(r"^(\S+)\s*=\s*\S+\s+@(\d+)(?:\s+PRIVATE)?$")
-    for raw in def_path.read_text(encoding="utf-8").splitlines():
-        line = raw.split(";", 1)[0].strip()
-        if not line or line.upper().startswith("LIBRARY"):
+    in_exports = False
+    for raw_line in def_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split(";", 1)[0].strip()
+        if not line:
             continue
         if line.upper() == "EXPORTS":
             in_exports = True
             continue
         if not in_exports:
             continue
-        match = line_re.match(line)
-        if not match:
-            raise ValueError(f"Unexpected .def export line in {def_path}: {raw!r}")
-        name, ordinal = match.group(1), int(match.group(2))
-        pairs.append((ordinal, name))
+        match = _DEF_EXPORT_RE.match(line)
+        if match:
+            pairs.append((int(match.group(2)), match.group(1)))
     pairs.sort(key=lambda item: item[0])
     return pairs
 
 
+def _extract_marker(data: bytes, prefix: bytes) -> str | None:
+    idx = data.find(prefix)
+    if idx < 0:
+        return None
+    end = idx
+    limit = min(len(data), idx + 128)
+    while end < limit and 0x20 < data[end] < 0x7F:
+        end += 1
+    return data[idx:end].decode("ascii", errors="replace")
+
+
 def audit_winhttp_dll(
     dll_path: pathlib.Path,
+    edition: str = "coop",
     sys32_path: pathlib.Path = SYSTEM32_WINHTTP,
-    def_path: pathlib.Path = DEFAULT_WINHTTP_DEF,
+    expected_version: str | None = None,
+    def_path: pathlib.Path | None = None,
 ) -> dict[str, Any]:
+    if edition not in EDITION_RULES:
+        raise ValueError(f"Unsupported edition '{edition}'. Choose coop or solo.")
+    rule = EDITION_RULES[edition]
     target = PeImage(dll_path)
     ref = PeImage(sys32_path)
     t_exp = target.exports()
     r_exp = ref.exports()
     imps = target.imports()
 
-    def_pairs = parse_def_exports(def_path)
-    ref_pairs = [(e["ordinal"], e["name"]) for e in r_exp["entries"]]
+    sys32_pairs = [(e["ordinal"], e["name"]) for e in r_exp["entries"]]
     tgt_pairs = [(e["ordinal"], e["name"]) for e in t_exp["entries"]]
-
-    def_names = {name for _, name in def_pairs}
-    ref_names = {e["name"] for e in r_exp["entries"] if e["name"]}
+    sys32_names = {e["name"] for e in r_exp["entries"] if e["name"]}
     tgt_names = {e["name"] for e in t_exp["entries"] if e["name"]}
-    missing = sorted(def_names - tgt_names)
-    extra = sorted(tgt_names - def_names)
-    missing_in_sys32 = sorted(tgt_names - ref_names)
-    ordinal_exact = tgt_pairs == def_pairs
-    if len(ref_pairs) == len(def_pairs):
-        ordinal_exact = ordinal_exact and (ref_pairs == tgt_pairs)
 
+    # Windows Server 2025 / 24H2+ adds newer winhttp.dll exports beyond the
+    # 70 exports in our .def file. Validate exact ordinals against winhttp.def
+    # and ensure every exported name is a real System32 winhttp.dll export.
+    resolved_def = def_path if def_path is not None else find_default_def(edition)
+    if resolved_def is not None and resolved_def.is_file():
+        expected_pairs = parse_def_exports(resolved_def)
+    else:
+        resolved_def = None
+        expected_pairs = sys32_pairs
+
+    expected_names = {name for _ord, name in expected_pairs if name}
+    missing = sorted(expected_names - tgt_names)
+    extra = sorted((tgt_names - expected_names) | (tgt_names - sys32_names))
+    sys32_exact = (len(sys32_pairs) != len(expected_pairs)) or (sys32_pairs == tgt_pairs)
+    ordinal_exact = (expected_pairs == tgt_pairs) and sys32_exact
+
+    forbidden_dll_set = BASE_FORBIDDEN_DLLS | rule["extra_forbidden_dlls"]
     imported_dlls = {k.removeprefix("delay:") for k in imps}
-    bad_dlls = sorted(imported_dlls & FORBIDDEN_IMPORT_DLLS)
+    bad_dlls = sorted(imported_dlls & forbidden_dll_set)
     all_funcs = {fn for fns in imps.values() for fn in fns}
-    bad_funcs = sorted(all_funcs & FORBIDDEN_FOCUS_IMPORTS)
+    bad_funcs = sorted(all_funcs & FORBIDDEN_IMPORTS)
+
+    size_bytes = len(target.data)
+    max_bytes = rule["max_bytes"]
+    size_ok = size_bytes <= max_bytes
+
+    marker_prefix = rule["marker_prefix"]
+    if expected_version:
+        required_marker = marker_prefix + expected_version.encode("ascii")
+        marker_found = required_marker in target.data
+    else:
+        marker_found = marker_prefix in target.data
+    detected_marker = _extract_marker(target.data, b"LUTT_MOD_EDITION=")
 
     ok = (
         t_exp["count"] == 70
@@ -217,50 +290,60 @@ def audit_winhttp_dll(
         and t_exp["unnamed"] == 0
         and not missing
         and not extra
-        and not missing_in_sys32
         and ordinal_exact
         and not bad_dlls
         and not bad_funcs
+        and size_ok
+        and marker_found
     )
     return {
         "ok": ok,
+        "edition": edition,
         "dll_path": str(dll_path),
+        "def_path": str(resolved_def) if resolved_def is not None else None,
+        "sys32_export_count": r_exp["count"],
+        "size_bytes": size_bytes,
+        "max_bytes": max_bytes,
+        "size_ok": size_ok,
+        "marker_prefix": marker_prefix.decode("ascii"),
+        "expected_version": expected_version,
+        "marker_found": marker_found,
+        "detected_marker": detected_marker,
         "export_count": t_exp["count"],
         "named_exports": t_exp["named"],
         "unnamed_exports": t_exp["unnamed"],
         "ordinal_exact_match": ordinal_exact,
         "missing_exports": missing,
         "extra_exports": extra,
-        "missing_in_sys32": missing_in_sys32,
         "imported_dlls": sorted(imps.keys()),
         "forbidden_dlls": bad_dlls,
+        "forbidden_imports": bad_funcs,
         "forbidden_focus_imports": bad_funcs,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Verify Win64 PE export table & import safety of winhttp.dll."
-    )
-    parser.add_argument("--dll", required=True, type=pathlib.Path, help="Path to built winhttp.dll")
-    parser.add_argument(
-        "--ref",
-        type=pathlib.Path,
-        default=SYSTEM32_WINHTTP,
-        help="Path to reference System32 winhttp.dll",
-    )
-    parser.add_argument(
-        "--def",
-        dest="def_path",
-        type=pathlib.Path,
-        default=DEFAULT_WINHTTP_DEF,
-        help="Path to reference winhttp.def file",
-    )
+    parser = argparse.ArgumentParser(description="Audit Win64 winhttp.dll exports and imports.")
+    parser.add_argument("--edition", choices=("coop", "solo"), default="coop")
+    parser.add_argument("--dll", required=True, type=pathlib.Path)
+    parser.add_argument("--sys32", type=pathlib.Path, default=SYSTEM32_WINHTTP)
+    parser.add_argument("--def-file", type=pathlib.Path, default=None)
+    parser.add_argument("--expected-version", default=None)
     args = parser.parse_args(argv)
-    report = audit_winhttp_dll(args.dll, args.ref, args.def_path)
+    try:
+        report = audit_winhttp_dll(
+            args.dll,
+            edition=args.edition,
+            sys32_path=args.sys32,
+            expected_version=args.expected_version,
+            def_path=args.def_file,
+        )
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        return 1
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

@@ -164,7 +164,21 @@ fn setup_exe_5x_repeat_install_upgrade_3x_uninstall_idempotency() {
         assert_eq!(fs::read(env.dll_path()).unwrap(), *reference_dll.as_ref().unwrap());
     }
 
-    // 3. 3x repeat --uninstall --silent must all succeed idempotently & preserve saves/backups.
+    // 3. First uninstall restores the backed-up stale/third-party winhttp.dll.
+    let third_party_bak = env.dll_path().parent().unwrap().join("winhttp.dll.thirdparty.bak");
+    assert!(third_party_bak.is_file(), "expected third-party backup from step 2");
+    let un_restore = env
+        .cmd()
+        .args(["--uninstall", "--silent", "--path"])
+        .arg(&env.game_dir)
+        .output()
+        .unwrap();
+    assert!(un_restore.status.success(), "uninstall restore failed");
+    assert!(un_restore.stdout.is_empty());
+    assert_eq!(fs::read(env.dll_path()).unwrap(), b"MZ_STALE_OLDER_VERSION_BYTES");
+    assert!(!third_party_bak.exists());
+
+    // 3x repeat --uninstall --silent now removes the restored file and is idempotent.
     for iter in 0..3 {
         let un = env
             .cmd()

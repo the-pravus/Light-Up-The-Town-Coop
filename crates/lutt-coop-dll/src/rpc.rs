@@ -10,8 +10,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use lutt_protocol::config::{CutsceneSkipInputMode, HoldToggleMode, PromptPlatform, SprintMode};
-use lutt_protocol::input_conflict::{ActionSlot, BindCheck, DeviceSlot, ImcContext};
+use lutt_qol_schema::config::{CutsceneSkipInputMode, HoldToggleMode, PromptPlatform, SprintMode};
+use lutt_qol_schema::input_conflict::{ActionSlot, BindCheck, DeviceSlot, ImcContext};
 use lutt_protocol::messages::{
     AdjustmentRawData, AnimMontageId, CheatAction, CutsceneSkipMode, DecorationRecord, FlightMode,
     HeldItemKind, LobbyPrivacy, OutfitSlot, PurchaseKind, TravelMode, TutBarnStageKind,
@@ -1163,6 +1163,432 @@ pub fn dispatch_json_rpc_line(raw: &str, status: &StatusView) -> String {
                 .to_string();
             dispatch_gp_rpc(&id_json, sync::GameplayRpcOp::InspectUe { target })
         }
+        "get_qol_status" => {
+            let in_session = sync::is_in_session_fast();
+            let (tod_str, flight_str) = resolve_qol_status_tod_flight(
+                in_session,
+                || {
+                    let snap = sync::snapshot_gameplay_sync();
+                    let fl_mode = match sync::local_flight_mode() {
+                        lutt_protocol::messages::FlightMode::Off => "off",
+                        lutt_protocol::messages::FlightMode::Gold => "gold",
+                        lutt_protocol::messages::FlightMode::Silver => "silver",
+                        lutt_protocol::messages::FlightMode::Rgb => "rgb",
+                        lutt_protocol::messages::FlightMode::Plain => "plain",
+                    };
+                    (snap.sandbox.time_of_day.as_str(), fl_mode)
+                },
+                || {
+                    (
+                        lutt_qol::time_of_day::current_preset().as_str(),
+                        lutt_qol::flight::current_flight_mode().as_str(),
+                    )
+                },
+            );
+            let body = serde_json::json!({
+                "ok": true,
+                "edition": "coop",
+                "version": env!("CARGO_PKG_VERSION"),
+                "in_session": in_session,
+                "is_authority": sync::is_host_or_mod_fast(),
+                "qol": lutt_qol::config_store::qol_snapshot(),
+                "creative": lutt_qol::config_store::creative_snapshot(),
+                "creative_tainted": lutt_qol::config_store::is_active_profile_creative_tainted(),
+                "qol_modal_open": lutt_qol::ui_qol::is_any_qol_modal_open(),
+                "hud_hidden": lutt_qol::hud_reticle::is_hud_hidden(),
+                "photo_mode": lutt_qol::camera_photo::photo_mode_active(),
+                "backup_count": lutt_qol::saves::backup_count(),
+                "tod": tod_str,
+                "flight": flight_str,
+                "save_route": lutt_qol::save_router::active_route(),
+                "save_path_guard_installed": lutt_qol::save_router::is_save_path_guard_installed(),
+                "display_revert_secs": lutt_qol::graphics::pending_display_revert_secs(),
+                "runtime": lutt_qol::runtime::boot_core::runtime_status_snapshot(),
+            })
+            .to_string();
+            json_rpc_ok(&id_json, &body)
+        }
+        "open_qol_modal" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let tab = v.get("tab").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            lutt_qol::ui_qol::open_modal(tab);
+            json_rpc_ok(&id_json, &serde_json::json!({"ok": true, "tab": tab}).to_string())
+        }
+        "close_qol_modal" => {
+            lutt_qol::ui_qol::close_modal();
+            json_rpc_ok(&id_json, r#"{"ok":true}"#)
+        }
+        "click_qol_widget" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let action = v.get("action").or_else(|| v.get("widget")).and_then(|x| x.as_str()).unwrap_or("");
+            let res: Result<serde_json::Value, String> = match action.trim().to_ascii_lowercase().as_str() {
+                "toggle_deco_picker" => {
+                    lutt_qol::ui_qol::toggle_deco_picker();
+                    Ok(serde_json::json!({"ok": true, "action": "toggle_deco_picker"}))
+                }
+                "toggle_hide_hud" => Ok(serde_json::json!({
+                    "ok": true,
+                    "hud_hidden": lutt_qol::hud_reticle::toggle_hide_hud()
+                })),
+                "camera_reset" => Ok(serde_json::json!({
+                    "ok": true,
+                    "triggered": lutt_qol::camera_photo::trigger_camera_reset()
+                })),
+                "confirm_display" => {
+                    lutt_qol::graphics::confirm_display_change();
+                    Ok(serde_json::json!({"ok": true}))
+                }
+                "revert_display" => {
+                    lutt_qol::graphics::revert_display_change();
+                    Ok(serde_json::json!({"ok": true}))
+                }
+                "restore_vanilla" => lutt_qol::graphics::restore_vanilla_defaults()
+                    .map(|()| serde_json::json!({"ok": true})),
+                "unstuck" => lutt_qol::bugfixes::trigger_unstuck()
+                    .map(|()| serde_json::json!({"ok": true})),
+                "dismiss_tips" => Ok(serde_json::json!({
+                    "ok": true,
+                    "dismissed": lutt_qol::bugfixes::dismiss_stuck_tips()
+                })),
+                other => Err(format!("Unknown QoL widget action: {other}")),
+            };
+            match res {
+                Ok(val) => json_rpc_ok(&id_json, &val.to_string()),
+                Err(e) => json_rpc_error(&id_json, -32602, &e),
+            }
+        }
+        "set_qol_config" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let patch = v.get("patch").unwrap_or(&v);
+            let merged_res: Result<lutt_qol_schema::QolConfig, String> = (|| {
+                let mut merged = serde_json::to_value(lutt_qol::config_store::qol_snapshot())
+                    .map_err(|e| format!("serialize qol failed: {e}"))?;
+                fn merge_json(dst: &mut serde_json::Value, src: &serde_json::Value) {
+                    if let (serde_json::Value::Object(dm), serde_json::Value::Object(sm)) =
+                        (&mut *dst, src)
+                    {
+                        for (k, val) in sm {
+                            merge_json(dm.entry(k.clone()).or_insert(serde_json::Value::Null), val);
+                        }
+                    } else {
+                        *dst = src.clone();
+                    }
+                }
+                merge_json(&mut merged, patch);
+                let mut next: lutt_qol_schema::QolConfig =
+                    serde_json::from_value(merged).map_err(|e| format!("invalid qol fields: {e}"))?;
+                next.sanitize();
+                lutt_qol::config_store::update_qol(|c| *c = next)
+            })();
+            match merged_res {
+                Ok(qol) => json_rpc_ok(&id_json, &serde_json::json!({"ok": true, "qol": qol}).to_string()),
+                Err(e) => json_rpc_error(&id_json, -32602, &e),
+            }
+        }
+        "apply_perf_preset" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let raw = v.get("preset").and_then(|x| x.as_str()).unwrap_or("");
+            let preset_opt = match raw.trim().to_ascii_lowercase().as_str() {
+                "vanilla" => Some(lutt_qol_schema::GraphicsPreset::Vanilla),
+                "balanced" => Some(lutt_qol_schema::GraphicsPreset::Balanced),
+                "laptopsaver" | "laptop_saver" | "laptop" => Some(lutt_qol_schema::GraphicsPreset::LaptopSaver),
+                "lowendigpu" | "low_end_igpu" | "igpu" => Some(lutt_qol_schema::GraphicsPreset::LowEndIgpu),
+                "d3dmetalmac" | "d3dmetal_mac" | "mac" => Some(lutt_qol_schema::GraphicsPreset::D3DMetalMac),
+                _ => None,
+            };
+            let Some(preset) = preset_opt else {
+                return json_rpc_error(&id_json, -32602, &format!("Unknown graphics preset: {raw}"));
+            };
+            match lutt_qol::graphics::apply_preset(preset) {
+                Ok(()) => json_rpc_ok(&id_json, &serde_json::json!({"ok": true, "preset": raw}).to_string()),
+                Err(e) => json_rpc_error(&id_json, -32000, &e),
+            }
+        }
+        "deco_qol_op" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let op_name = v.get("op").and_then(|x| x.as_str()).unwrap_or("");
+            let guid = v.get("guid").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let res: Result<serde_json::Value, String> = match op_name.trim().to_ascii_lowercase().as_str() {
+                "tension" | "adjust_cable_tension" => {
+                    let delta = v.get("delta").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                    let op = lutt_qol::bridge::QolDecoOp::AdjustCableTension { guid, delta };
+                    if sync::is_in_session_fast() {
+                        sync::submit_qol_deco_op(&op).map(|()| serde_json::json!({"ok": true, "routed": "coop"}))
+                    } else {
+                        lutt_qol::deco_qol::adjust_cable_tension(delta)
+                            .map(|()| serde_json::json!({"ok": true, "routed": "local"}))
+                    }
+                }
+                "rotate" | "rotate_absolute" => {
+                    let pitch = v.get("pitch").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                    let yaw = v.get("yaw").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                    let roll = v.get("roll").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+                    let op = lutt_qol::bridge::QolDecoOp::RotateAbsolute { guid, pitch, yaw, roll };
+                    if sync::is_in_session_fast() {
+                        sync::submit_qol_deco_op(&op).map(|()| serde_json::json!({"ok": true, "routed": "coop"}))
+                    } else {
+                        let axis = v.get("axis").and_then(|x| x.as_u64()).unwrap_or(1) as u8;
+                        lutt_qol::deco_qol::trigger_rotate_90(axis)
+                            .map(|()| serde_json::json!({"ok": true, "routed": "local"}))
+                    }
+                }
+                "bulb_color" | "set_bulb_color" => {
+                    let r = v.get("r").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                    let g = v.get("g").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                    let b = v.get("b").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                    lutt_qol::deco_qol::set_bulb_meta_for_guid(&guid, Some([r, g, b]), None, None)
+                        .map(|()| serde_json::json!({"ok": true}))
+                }
+                "bulb_density" | "set_bulb_density" => {
+                    let spacing = v
+                        .get("spacing_cm")
+                        .or_else(|| v.get("bulb_spacing_cm"))
+                        .and_then(|x| x.as_f64())
+                        .map(|n| n as f32);
+                    let density = v.get("density").and_then(|x| x.as_f64()).map(|n| n as f32);
+                    lutt_qol::deco_qol::set_bulb_meta_for_guid(
+                        &guid,
+                        None,
+                        spacing,
+                        density,
+                    )
+                    .map(|()| serde_json::json!({"ok": true}))
+                }
+                "redo" => {
+                    if sync::is_in_session_fast() {
+                        sync::submit_qol_deco_op(&lutt_qol::bridge::QolDecoOp::Redo)
+                            .map(|()| serde_json::json!({"ok": true, "routed": "coop"}))
+                    } else {
+                        lutt_qol::deco_qol::trigger_redo()
+                            .map(|()| serde_json::json!({"ok": true, "routed": "local"}))
+                    }
+                }
+                "delete" | "delete_target" => {
+                    let op = lutt_qol::bridge::QolDecoOp::DeleteTarget { guid };
+                    sync::submit_qol_deco_op(&op).map(|()| serde_json::json!({"ok": true}))
+                }
+                "paste_blueprint" => {
+                    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let count = v.get("item_count").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                    if !sync::is_host_or_mod_fast() {
+                        Err("Host or Moderator required".to_string())
+                    } else {
+                        let op = lutt_qol::bridge::QolDecoOp::PasteBlueprint { name, item_count: count };
+                        sync::submit_qol_deco_op(&op).map(|()| serde_json::json!({"ok": true}))
+                    }
+                }
+                "clear_zone" => {
+                    if !sync::is_host_or_mod_fast() {
+                        Err("Host or Moderator required".to_string())
+                    } else {
+                        sync::submit_qol_deco_op(&lutt_qol::bridge::QolDecoOp::ClearZone)
+                            .map(|()| serde_json::json!({"ok": true}))
+                    }
+                }
+                other => Err(format!("Unknown deco_qol_op: {other}")),
+            };
+            match res {
+                Ok(val) => json_rpc_ok(&id_json, &val.to_string()),
+                Err(e) => {
+                    let body = serde_json::json!({"ok": false, "error": e}).to_string();
+                    json_rpc_error(&id_json, -32000, &body)
+                }
+            }
+        }
+        "set_solo_profile" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let Some(pid) = v.get("profile_id").or_else(|| v.get("id")).and_then(|x| x.as_str()) else {
+                return json_rpc_error(&id_json, -32602, "Missing string param 'profile_id'");
+            };
+            match lutt_qol::saves::switch_solo_profile(pid) {
+                Ok(()) => json_rpc_ok(&id_json, &serde_json::json!({
+                    "ok": true,
+                    "profile_id": pid,
+                    "save_route": lutt_qol::save_router::active_route(),
+                }).to_string()),
+                Err(e) => json_rpc_error(&id_json, -32000, &e),
+            }
+        }
+        "trigger_backup" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("rpc");
+            match lutt_qol::saves::trigger_backup_now(reason) {
+                Ok(path) => json_rpc_ok(&id_json, &serde_json::json!({
+                    "ok": true,
+                    "path": path,
+                    "backup_count": lutt_qol::saves::backup_count(),
+                }).to_string()),
+                Err(e) => json_rpc_error(&id_json, -32000, &e),
+            }
+        }
+        "open_options_menu" => {
+            let body = match ui::rpc_open_options_menu() {
+                Ok(val) => val.to_string(),
+                Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
+            };
+            json_rpc_ok(&id_json, &body)
+        }
+        "get_pause_layout" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let vp_h = v.get("viewport_height").and_then(|x| x.as_i64()).unwrap_or(800) as i32;
+            let slot_pad = lutt_qol::ui_core::pause_coordinator::recommended_pause_slot_padding(vp_h);
+            let entries: Vec<&str> = lutt_qol::ui_core::pause_coordinator::ordered_pause_entries(true)
+                .into_iter()
+                .map(|k| match k {
+                    lutt_qol::ui_core::pause_coordinator::PauseEntryKind::HostExtra => "multiplayer",
+                    lutt_qol::ui_core::pause_coordinator::PauseEntryKind::CommunityPatch => "community patch",
+                    lutt_qol::ui_core::pause_coordinator::PauseEntryKind::Controls => "controls",
+                })
+                .collect();
+            json_rpc_ok(&id_json, &serde_json::json!({
+                "ok": true,
+                "viewport_height": vp_h,
+                "recommended_slot_padding": slot_pad,
+                "ordered_entries": entries,
+                "community_patch_injected": lutt_qol::ui_core::pause_coordinator::is_community_patch_injected(),
+                "controls_injected": lutt_qol::ui_core::pause_coordinator::is_controls_injected(),
+            }).to_string())
+        }
+        "qa_ui_buttons" => match lutt_qol::ui_qol::qa_driver::list_ui_buttons() {
+            Ok(ui) => json_rpc_ok(&id_json, &serde_json::json!({"ok": true, "ui": ui}).to_string()),
+            Err(e) => json_rpc_error(&id_json, -32000, &e),
+        },
+        "qa_ui_click" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let scope = v.get("scope").and_then(|x| x.as_str()).unwrap_or("modal");
+            let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            match lutt_qol::ui_qol::qa_driver::click_ui_button(scope, index) {
+                Ok(click) => json_rpc_ok(&id_json, &serde_json::json!({"ok": true, "click": click}).to_string()),
+                Err(e) => json_rpc_error(&id_json, -32000, &e),
+            }
+        }
+        "qa_ui_set_text" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let target = v.get("target").and_then(|x| x.as_str()).unwrap_or("");
+            let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            match lutt_qol::ui_qol::qa_driver::set_ui_text(target, text) {
+                Ok(res) => json_rpc_ok(&id_json, &serde_json::json!({"ok": true, "text": res}).to_string()),
+                Err(e) => json_rpc_error(&id_json, -32000, &e),
+            }
+        }
+        "qa_remap_state" => json_rpc_ok(
+            &id_json,
+            &serde_json::json!({
+                "ok": true,
+                "remap": lutt_qol::input::remap_ui::qa_list_buttons(),
+                "snap": lutt_qol::input::remap_ui::snapshot_ui_json(),
+            })
+            .to_string(),
+        ),
+        "qa_remap_click" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let Some(role) = v.get("role").and_then(|x| x.as_str()) else {
+                return json_rpc_error(&id_json, -32602, "missing params.role");
+            };
+            match lutt_qol::input::remap_ui::click_remap_widget(role) {
+                Ok(snap) => json_rpc_ok(&id_json, &serde_json::json!({"ok": true, "snap": snap}).to_string()),
+                Err(e) => json_rpc_error(&id_json, -32000, &e),
+            }
+        }
+        "qa_vanilla_buttons" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let filter = v.get("filter").and_then(|x| x.as_str()).unwrap_or("");
+            match lutt_qol::ui_qol::qa_driver::list_vanilla_buttons(filter) {
+                Ok(vanilla) => json_rpc_ok(&id_json, &serde_json::json!({"ok": true, "vanilla": vanilla}).to_string()),
+                Err(e) => json_rpc_error(&id_json, -32000, &e),
+            }
+        }
+        "qa_vanilla_click" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let Some(obj_idx) = v.get("obj_idx").and_then(|x| x.as_i64()) else {
+                return json_rpc_error(&id_json, -32602, "missing params.obj_idx");
+            };
+            let fn_hint = v.get("fn").and_then(|x| x.as_str()).unwrap_or("");
+            match lutt_qol::ui_qol::qa_driver::click_vanilla_button(obj_idx as i32, fn_hint) {
+                Ok(click) => json_rpc_ok(&id_json, &serde_json::json!({"ok": true, "click": click}).to_string()),
+                Err(e) => json_rpc_error(&id_json, -32000, &e),
+            }
+        }
+        "qa_travel_level" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let Some(row) = v.get("row").or_else(|| v.get("target")).and_then(|x| x.as_str()) else {
+                return json_rpc_error(&id_json, -32602, "missing params.row");
+            };
+            lutt_qol::graphics::request_qa_travel_level(row);
+            json_rpc_ok(&id_json, &serde_json::json!({"ok": true, "queued_row": row}).to_string())
+        }
+        "qa_cvar_matrix" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let refresh = v.get("refresh").and_then(|x| x.as_bool()).unwrap_or(false);
+            let prev_gen = if refresh {
+                lutt_qol::graphics::request_cvar_matrix_refresh()
+            } else {
+                lutt_qol::graphics::cvar_matrix_generation()
+            };
+            let cvars: Vec<serde_json::Value> = lutt_qol::graphics::cvar_matrix_snapshot()
+                .into_iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "name": c.name,
+                        "found": c.found,
+                        "flags": c.flags,
+                        "is_read_only": c.is_read_only,
+                        "is_cheat": c.is_cheat,
+                        "is_scalability": c.is_scalability,
+                        "is_unregistered": c.is_unregistered,
+                        "set_by_priority": c.set_by_priority,
+                        "int_value": c.int_value,
+                        "float_value": c.float_value,
+                    })
+                })
+                .collect();
+            json_rpc_ok(
+                &id_json,
+                &serde_json::json!({
+                    "ok": true,
+                    "generation": lutt_qol::graphics::cvar_matrix_generation(),
+                    "prev_generation": prev_gen,
+                    "cvars": cvars,
+                })
+                .to_string(),
+            )
+        }
+        "qa_fps_stats" => {
+            let v: serde_json::Value = serde_json::from_str(params).unwrap_or_default();
+            let reset = v.get("reset").and_then(|x| x.as_bool()).unwrap_or(false);
+            let (n, fps, avg_ms, p50_ms, p95_ms) = lutt_qol::graphics::fps_stats_snapshot(reset);
+            json_rpc_ok(
+                &id_json,
+                &serde_json::json!({
+                    "ok": true,
+                    "samples": n,
+                    "fps": fps,
+                    "avg_ms": avg_ms,
+                    "p50_ms": p50_ms,
+                    "p95_ms": p95_ms,
+                })
+                .to_string(),
+            )
+        }
+        "qa_vcursor_status" => {
+            let (installed, active, main_hwnd, mouse_msgs, focus_eaten, x, y) =
+                lutt_qol::runtime::bg_playtest::virtual_cursor_stats();
+            json_rpc_ok(
+                &id_json,
+                &serde_json::json!({
+                    "ok": true,
+                    "env_active": lutt_qol::runtime::bg_playtest::vcursor_env_active(),
+                    "installed": installed,
+                    "active": active,
+                    "main_hwnd": main_hwnd,
+                    "mouse_msgs": mouse_msgs,
+                    "focus_eaten": focus_eaten,
+                    "x": x,
+                    "y": y,
+                })
+                .to_string(),
+            )
+        }
         other => json_rpc_error(&id_json, -32601, &format!("Method not found: {other}")),
     }
 }
@@ -1323,6 +1749,8 @@ fn parse_decoration_record(v: &serde_json::Value) -> Result<DecorationRecord, St
         particle_positions,
         rendered_mesh_scale: parse_f32_3(v.get("rendered_mesh_scale")).unwrap_or([1.0, 1.0, 1.0]),
         icicle_variant: v.get("icicle_variant").and_then(|x| x.as_u64()).map(|n| n as u8),
+        bulb_rgb: v.get("bulb_rgb").and_then(|x| x.as_array()).filter(|a| a.len() == 3).and_then(|a| Some([a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32])),
+        bulb_spacing_cm: v.get("bulb_spacing_cm").and_then(|x| x.as_f64()).map(|n| n as f32),
     })
 }
 
@@ -1857,7 +2285,7 @@ mod tests {
 
     #[test]
     fn phase2_rpc_ui_preview_and_param_parsing() {
-        let _guard = remap_ui::UI_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lutt_qol::ui_core::UI_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let status = StatusView::default();
         let open = dispatch_json_rpc_line(
             r#"{"jsonrpc":"2.0","id":11,"method":"open_remapper_modal"}"#,
@@ -2282,6 +2710,15 @@ fn parse_cheat_action(v: &serde_json::Value) -> Result<CheatAction, String> {
                 })? as u16;
             Ok(CheatAction::SetMoveSpeedMultiplier { scale_pct })
         }
+        "set_jump_boost_pct" | "set_jump_boost" | "jump_boost" => {
+            let pct = v
+                .get("pct")
+                .or_else(|| v.get("jump_boost_pct"))
+                .and_then(|x| x.as_u64())
+                .ok_or_else(|| "Missing integer param 'pct' for set_jump_boost_pct".to_string())?
+                as u16;
+            Ok(CheatAction::SetJumpBoostPct(lutt_protocol::clamp_jump_boost_pct(pct)))
+        }
         "summon_all_to_sender" | "summon_all" | "summon" => Ok(CheatAction::SummonAllToSender),
         "set_time_of_day" | "time_of_day" | "set_tod" | "tod" => {
             let raw = v
@@ -2302,5 +2739,48 @@ fn parse_cheat_action(v: &serde_json::Value) -> Result<CheatAction, String> {
             Ok(CheatAction::SetTimeOfDay(preset))
         }
         other => Err(format!("Unknown sandbox action: {other}")),
+    }
+}
+
+/// Selects live Co-op `time_of_day` and `flight` labels when `in_session == true`,
+/// falling back to solo `lutt-qol` state otherwise.
+pub(crate) fn resolve_qol_status_tod_flight(
+    in_session: bool,
+    coop_state: impl FnOnce() -> (&'static str, &'static str),
+    solo_state: impl FnOnce() -> (&'static str, &'static str),
+) -> (&'static str, &'static str) {
+    if in_session {
+        coop_state()
+    } else {
+        solo_state()
+    }
+}
+
+#[cfg(test)]
+mod w6a_fix_tests {
+    use super::*;
+
+    #[test]
+    fn get_qol_status_uses_live_coop_tod_and_flight_in_session() {
+        assert_eq!(
+            resolve_qol_status_tod_flight(true, || ("night", "gold"), || ("auto", "off")),
+            ("night", "gold")
+        );
+        assert_eq!(
+            resolve_qol_status_tod_flight(false, || ("night", "gold"), || ("evening", "rgb")),
+            ("evening", "rgb")
+        );
+    }
+
+    #[test]
+    fn open_options_menu_returns_structured_error_when_headless() {
+        let status = StatusView::default();
+        let resp = dispatch_json_rpc_line(
+            r#"{"jsonrpc":"2.0","id":99,"method":"open_options_menu"}"#,
+            &status,
+        );
+        let v: serde_json::Value = serde_json::from_str(&resp).expect("valid rpc json");
+        assert_eq!(v["result"]["ok"], false);
+        assert!(v["result"]["error"].as_str().is_some_and(|s| !s.is_empty()));
     }
 }

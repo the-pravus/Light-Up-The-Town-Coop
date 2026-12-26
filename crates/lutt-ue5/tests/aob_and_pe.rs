@@ -80,8 +80,8 @@ fn test_synthetic_aob_unique_duplicate_and_rip_extraction() {
 }
 
 #[test]
-fn test_all_38_aobs_unique_exact_against_real_shipping_exe() {
-    assert_eq!(VERIFIED_AOBS.len(), 38, "expected 38 verified AOB specs (01 + 04)");
+fn test_all_42_aobs_unique_exact_against_real_shipping_exe() {
+    assert_eq!(VERIFIED_AOBS.len(), 42, "expected 42 verified AOB specs (core + ConsoleManager)");
 
     let steam_exe = Path::new(
         r"C:\Program Files (x86)\Steam\steamapps\common\Light Up The Town\LightUpTheTown\Binaries\Win64\LightUpTheTown-Win64-Shipping.exe",
@@ -119,9 +119,14 @@ fn test_all_38_aobs_unique_exact_against_real_shipping_exe() {
         );
     }
 
-    assert_eq!(report.hits, 38);
+    assert_eq!(report.hits, 42);
     assert!(report.misses.is_empty());
     assert_eq!(globals.gworld, globals.gworld_alt, "GWorld and GWorld_Alt must match");
+    assert_eq!(
+        globals.iconsole_manager_singleton,
+        globals.image_base + 0x0839_e2f8,
+        "IConsoleManager::Singleton RIP target mismatch"
+    );
     assert_eq!(
         report.process_event_vtable_match,
         Some(true),

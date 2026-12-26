@@ -272,6 +272,8 @@ pub struct DecorationRecordSummary {
     pub adjustments_count: usize,
     pub particles_count: usize,
     pub icicle_variant: Option<u8>,
+    pub bulb_rgb: Option<[f32; 3]>,
+    pub bulb_spacing_cm: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1479,6 +1481,8 @@ pub fn parse_level_gvas_decorations(bytes: &[u8]) -> Result<Vec<DecorationRecord
             particle_positions: Vec::new(),
             rendered_mesh_scale: [1.0, 1.0, 1.0],
             icicle_variant: None,
+            bulb_rgb: None,
+            bulb_spacing_cm: None,
         };
 
         for f in fields {
@@ -1675,6 +1679,10 @@ fn is_finite_dec_edit_op(op: &DecEditOp) -> bool {
             .iter()
             .all(|p| is_finite_vec3_f64(*p)),
         DecEditOp::ApplyAdjustment { data, .. } => is_finite_adjustment(data),
+        DecEditOp::SetBulbMeta { bulb_rgb, bulb_spacing_cm } => {
+            bulb_rgb.is_none_or(|rgb| rgb.iter().all(|v| v.is_finite()))
+                && bulb_spacing_cm.is_none_or(|s| s.is_finite())
+        }
     }
 }
 
@@ -1945,6 +1953,12 @@ pub struct DecorationSyncManager {
 
     /// Bounded per-tick FIFO queue for live UE5 remote decoration replay (Scenario 7 pacing).
     pending_ue_ops: VecDeque<PendingUeDecOp>,
+    /// Bounded per-tick FIFO queue for QoL batch ops (`PasteBlueprint` / `ClearZone`, <= 6/tick).
+    pending_qol_ops: VecDeque<(String, Guid, DecEditOp)>,
+    /// Last deleted decoration record for local QoL Redo forwarding.
+    local_redo_records: Vec<DecorationRecord>,
+    /// Monotonic nonce ensuring Co-op Redo mints unique non-tombstoned GUIDs.
+    redo_guid_nonce: u64,
 
     /// Queued delayed tasks pumped on game-thread `tick`.
     pending_adjustments: Vec<PendingAdjustment>,
@@ -2051,6 +2065,8 @@ impl DecorationSyncManager {
             self.pending_prop_finalizes.clear();
             self.pending_local_actor_reads.clear();
             self.pending_ue_ops.clear();
+            self.pending_qol_ops.clear();
+            self.local_redo_records.clear();
             self.pending_out_msgs.clear();
             self.incoming_snapshots.clear();
             self.local_held_guid = None;
@@ -2112,6 +2128,7 @@ impl DecorationSyncManager {
         self.pending_prop_finalizes.clear();
         self.pending_local_actor_reads.clear();
         self.pending_ue_ops.clear();
+        self.pending_qol_ops.clear();
         self.pending_adjustments.clear();
         self.pending_curve_refines.clear();
         self.pending_swing_settles.clear();
@@ -3355,6 +3372,20 @@ impl DecorationSyncManager {
         }
 
         // Bounded per-tick drain of remote UE5 decoration spawns/destroys/edits (Scenario 7 pacing).
+        if !self.pending_qol_ops.is_empty() && !physics_paused {
+            const MAX_QOL_OPS_PER_TICK: usize = 6;
+            let mut drained = 0usize;
+            while drained < MAX_QOL_OPS_PER_TICK {
+                let Some((zone, guid, op)) = self.pending_qol_ops.pop_front() else {
+                    break;
+                };
+                if zone != self.local_zone {
+                    continue;
+                }
+                let _ = self.submit_local_edit(g, &zone, guid, op, true, out_msgs);
+                drained += 1;
+            }
+        }
         if !self.pending_ue_ops.is_empty() {
             let _ = self.drain_paced_ue_ops_with_lookup(
                 g,
@@ -3962,6 +3993,18 @@ impl DecorationSyncManager {
             return Err("decoration GUID cannot be zero".to_string());
         }
         let zone = self.active_zone();
+        if let Some(prev) = self
+            .zones
+            .get(&zone)
+            .and_then(|d| d.get(&guid))
+            .or_else(|| self.local_applied.get(&zone).and_then(|m| m.get(&guid)))
+            .cloned()
+        {
+            if self.local_redo_records.len() >= 32 {
+                self.local_redo_records.remove(0);
+            }
+            self.local_redo_records.push(prev);
+        }
         let zone_rev = self.submit_local_edit(
             g,
             &zone,
@@ -3979,6 +4022,260 @@ impl DecorationSyncManager {
             "cascade": cascade,
             "zone_rev": zone_rev,
         }))
+    }
+
+    pub fn submit_qol_deco_op(
+        &mut self,
+        g: Option<&EngineGlobals>,
+        op: &lutt_qol::bridge::QolDecoOp,
+        out_msgs: &mut Vec<(Option<PeerId>, NetMessage)>,
+    ) -> Result<(), String> {
+        use lutt_qol::bridge::QolDecoOp;
+        let zone = self.active_zone();
+        match op {
+            QolDecoOp::ChangeSelection { .. } => Ok(()),
+            QolDecoOp::AdjustCableTension { guid, delta } => {
+                if !delta.is_finite() {
+                    return Err("non-finite cable tension delta".to_string());
+                }
+                let parsed = Guid::from_hex(guid).ok_or_else(|| format!("invalid guid: {guid}"))?;
+                let clamped = (*delta).clamp(-10.0, 10.0) as f64;
+                let data = AdjustmentRawData {
+                    float_val: clamped,
+                    bool_val: false,
+                    int_val: 0,
+                    string_val: String::new(),
+                    vector_val: [0.0; 3],
+                    validated: true,
+                };
+                self.submit_local_edit(
+                    g,
+                    &zone,
+                    parsed,
+                    DecEditOp::ApplyAdjustment {
+                        kind: UserAdjustmentType::Tension,
+                        data,
+                    },
+                    true,
+                    out_msgs,
+                )?;
+                Ok(())
+            }
+            QolDecoOp::RotateAbsolute { guid, pitch, yaw, roll } => {
+                if !pitch.is_finite() || !yaw.is_finite() || !roll.is_finite() {
+                    return Err("non-finite rotation values".to_string());
+                }
+                let parsed = Guid::from_hex(guid).ok_or_else(|| format!("invalid guid: {guid}"))?;
+                let data = AdjustmentRawData {
+                    float_val: 0.0,
+                    bool_val: false,
+                    int_val: 0,
+                    string_val: String::new(),
+                    vector_val: [*pitch as f64, *yaw as f64, *roll as f64],
+                    validated: true,
+                };
+                self.submit_local_edit(
+                    g,
+                    &zone,
+                    parsed,
+                    DecEditOp::ApplyAdjustment {
+                        kind: UserAdjustmentType::Rotation,
+                        data,
+                    },
+                    true,
+                    out_msgs,
+                )?;
+                Ok(())
+            }
+            QolDecoOp::SetBulbColor { guid, r, g: gv, b } => {
+                let rgb = lutt_protocol::sanitize_bulb_rgb([*r, *gv, *b])
+                    .ok_or_else(|| "non-finite bulb RGB".to_string())?;
+                let parsed = Guid::from_hex(guid).ok_or_else(|| format!("invalid guid: {guid}"))?;
+                self.submit_local_edit(
+                    g,
+                    &zone,
+                    parsed,
+                    DecEditOp::SetBulbMeta {
+                        bulb_rgb: Some(rgb),
+                        bulb_spacing_cm: None,
+                    },
+                    true,
+                    out_msgs,
+                )?;
+                Ok(())
+            }
+            QolDecoOp::SetBulbDensity { guid, density } => {
+                let spacing = lutt_protocol::sanitize_bulb_spacing_cm(*density)
+                    .ok_or_else(|| "non-finite bulb density".to_string())?;
+                let parsed = Guid::from_hex(guid).ok_or_else(|| format!("invalid guid: {guid}"))?;
+                self.submit_local_edit(
+                    g,
+                    &zone,
+                    parsed,
+                    DecEditOp::SetBulbMeta {
+                        bulb_rgb: None,
+                        bulb_spacing_cm: Some(spacing),
+                    },
+                    true,
+                    out_msgs,
+                )?;
+                Ok(())
+            }
+            QolDecoOp::DeleteTarget { guid } => {
+                let parsed = Guid::from_hex(guid).ok_or_else(|| format!("invalid guid: {guid}"))?;
+                if let Some(prev) = self
+                    .zones
+                    .get(&zone)
+                    .and_then(|d| d.get(&parsed))
+                    .or_else(|| self.local_applied.get(&zone).and_then(|m| m.get(&parsed)))
+                    .cloned()
+                {
+                    if self.local_redo_records.len() >= 32 {
+                        self.local_redo_records.remove(0);
+                    }
+                    self.local_redo_records.push(prev);
+                }
+                self.submit_local_edit(
+                    g,
+                    &zone,
+                    parsed,
+                    DecEditOp::Delete {
+                        cascade_children: false,
+                    },
+                    true,
+                    out_msgs,
+                )?;
+                Ok(())
+            }
+            QolDecoOp::Redo => {
+                if let Some(mut rec) = self.local_redo_records.pop() {
+                    let old_guid = rec.guid;
+                    let zone_ref = self.zones.get(&zone);
+                    let mut new_guid = old_guid;
+                    let needs_fresh_guid = zone_ref.is_some_and(|d| d.is_tombstoned(&old_guid))
+                        || self.in_session;
+                    if needs_fresh_guid {
+                        loop {
+                            self.redo_guid_nonce = self.redo_guid_nonce.wrapping_add(1);
+                            let mut bytes = old_guid.0;
+                            let zone_hash = lutt_protocol::hash_location_id(&zone) as u64;
+                            let mix = self
+                                .redo_guid_nonce
+                                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ zone_hash.rotate_left(17)
+                                ^ (self.local_peer_id as u64).rotate_left(48);
+                            let low = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
+                            let high = u64::from_le_bytes(bytes[0..8].try_into().unwrap_or([0; 8]));
+                            let next_high = high ^ self.redo_guid_nonce.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                            let next_low = low.wrapping_add(mix ^ 0x517C_C1B7_2722_0A95).max(1);
+                            bytes[0..8].copy_from_slice(&next_high.to_le_bytes());
+                            bytes[8..16].copy_from_slice(&next_low.to_le_bytes());
+                            bytes[6] = (bytes[6] & 0x0F) | 0x40;
+                            bytes[8] = (bytes[8] & 0x3F) | 0x80;
+                            let cand = Guid::new(bytes);
+                            let collides = cand.is_zero()
+                                || cand == old_guid
+                                || self.zones.get(&zone).is_some_and(|d| {
+                                    d.is_tombstoned(&cand) || d.get(&cand).is_some()
+                                });
+                            if !collides {
+                                new_guid = cand;
+                                break;
+                            }
+                        }
+                        rec.guid = new_guid;
+                    }
+                    self.submit_local_edit(
+                        g,
+                        &zone,
+                        new_guid,
+                        DecEditOp::Upsert {
+                            record: rec,
+                            is_throw: false,
+                        },
+                        true,
+                        out_msgs,
+                    )?;
+                    self.local_undo_stack.push(new_guid);
+                }
+                Ok(())
+            }
+            QolDecoOp::ClearZone => {
+                let guids: Vec<Guid> = self
+                    .zones
+                    .get(&zone)
+                    .map(|d| d.records().keys().copied().collect())
+                    .or_else(|| self.local_applied.get(&zone).map(|m| m.keys().copied().collect()))
+                    .unwrap_or_default();
+                for guid in guids {
+                    self.pending_qol_ops.push_back((
+                        zone.clone(),
+                        guid,
+                        DecEditOp::Delete {
+                            cascade_children: false,
+                        },
+                    ));
+                }
+                Ok(())
+            }
+            QolDecoOp::PasteBlueprint { name, item_count } => {
+                let bp_path = lutt_qol::config_store::data_dir()
+                    .join("Blueprints")
+                    .join(format!("{name}.luttbp.json"));
+                let raw = std::fs::read_to_string(&bp_path)
+                    .map_err(|e| format!("read blueprint {}: {e}", bp_path.display()))?;
+                let bp: lutt_qol_schema::blueprint::TownBlueprintV1 = serde_json::from_str(&raw)
+                    .map_err(|e| format!("parse blueprint {name}: {e}"))?;
+                let limit = if *item_count == 0 {
+                    bp.items.len()
+                } else {
+                    (*item_count).min(bp.items.len())
+                };
+                for (idx, item) in bp.items.into_iter().take(limit).enumerate() {
+                    if item.validate().is_err() {
+                        continue;
+                    }
+                    let mut bytes = [0u8; 16];
+                    let seed = (lutt_protocol::hash_location_id(&zone) as u64)
+                        .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+                    bytes[8..16].copy_from_slice(&(idx as u64 + 1).to_le_bytes());
+                    let guid = Guid::new(bytes);
+                    let cls = item.class_path.unwrap_or_else(|| {
+                        "/Game/Decorations/BP_Decoration_Base.BP_Decoration_Base_C".to_string()
+                    });
+                    let end = item.end_pos.unwrap_or(item.pos);
+                    let rec = DecorationRecord {
+                        guid,
+                        class_path: cls,
+                        start_rotation_quat: [item.rot_deg[0], item.rot_deg[1], item.rot_deg[2], 1.0],
+                        start_translation: item.pos,
+                        start_scale: item.scale,
+                        end_location: end,
+                        length: 0.0,
+                        parent_guid: Guid::ZERO,
+                        style_path: item.style_path,
+                        adjustments: BTreeMap::new(),
+                        particle_positions: Vec::new(),
+                        rendered_mesh_scale: [1.0, 1.0, 1.0],
+                        icicle_variant: None,
+                        bulb_rgb: item.rgb.and_then(lutt_protocol::sanitize_bulb_rgb),
+                        bulb_spacing_cm: item
+                            .bulb_spacing
+                            .and_then(lutt_protocol::sanitize_bulb_spacing_cm),
+                    };
+                    self.pending_qol_ops.push_back((
+                        zone.clone(),
+                        guid,
+                        DecEditOp::Upsert {
+                            record: rec,
+                            is_throw: false,
+                        },
+                    ));
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn rpc_test_undo_guard(
@@ -4025,6 +4322,8 @@ impl DecorationSyncManager {
                         adjustments_count: r.adjustments.len(),
                         particles_count: r.particle_positions.len(),
                         icicle_variant: r.icicle_variant,
+                        bulb_rgb: r.bulb_rgb,
+                        bulb_spacing_cm: r.bulb_spacing_cm,
                     })
                     .collect()
             })
@@ -4808,6 +5107,33 @@ impl DecorationSyncManager {
                         data: data.clone(),
                     });
             }
+            DecEditOp::SetBulbMeta { bulb_rgb, bulb_spacing_cm } => {
+                let clean_rgb = bulb_rgb.and_then(lutt_protocol::sanitize_bulb_rgb);
+                let clean_spacing = bulb_spacing_cm.and_then(lutt_protocol::sanitize_bulb_spacing_cm);
+                let applied = if let Some(rec) = self
+                    .local_applied
+                    .entry(zone.to_string())
+                    .or_default()
+                    .get_mut(&guid)
+                {
+                    if let Some(rgb) = clean_rgb {
+                        rec.bulb_rgb = Some(rgb);
+                    }
+                    if let Some(spacing) = clean_spacing {
+                        rec.bulb_spacing_cm = Some(spacing);
+                    }
+                    true
+                } else {
+                    false
+                };
+                logger::info(
+                    "DECO_SYNC",
+                    &format!(
+                        "set_bulb_meta site=paced_ue zone={zone} guid={} bulb_spacing_cm={clean_spacing:?} bulb_rgb={clean_rgb:?} applied={applied}",
+                        guid.to_hex()
+                    ),
+                );
+            }
         }
     }
 
@@ -5586,6 +5912,33 @@ impl DecorationSyncManager {
                     rec.adjustments.insert(*kind, data.clone());
                 }
             }
+            DecEditOp::SetBulbMeta { bulb_rgb, bulb_spacing_cm } => {
+                let clean_rgb = bulb_rgb.and_then(lutt_protocol::sanitize_bulb_rgb);
+                let clean_spacing = bulb_spacing_cm.and_then(lutt_protocol::sanitize_bulb_spacing_cm);
+                let applied = if let Some(rec) = self
+                    .local_applied
+                    .entry(zone.to_string())
+                    .or_default()
+                    .get_mut(&guid)
+                {
+                    if let Some(rgb) = clean_rgb {
+                        rec.bulb_rgb = Some(rgb);
+                    }
+                    if let Some(spacing) = clean_spacing {
+                        rec.bulb_spacing_cm = Some(spacing);
+                    }
+                    true
+                } else {
+                    false
+                };
+                logger::info(
+                    "DECO_SYNC",
+                    &format!(
+                        "set_bulb_meta site=mirror zone={zone} guid={} bulb_spacing_cm={clean_spacing:?} bulb_rgb={clean_rgb:?} applied={applied}",
+                        guid.to_hex()
+                    ),
+                );
+            }
         }
     }
 
@@ -5749,6 +6102,34 @@ impl DecorationSyncManager {
                 if let Some(g_ref) = g {
                     self.apply_ue_adjustment_and_scale(g_ref, guid, *kind, data, mesh_scale);
                 }
+            }
+            DecEditOp::SetBulbMeta { bulb_rgb, bulb_spacing_cm } => {
+                self.mark_echo_suppression(guid);
+                let clean_rgb = bulb_rgb.and_then(lutt_protocol::sanitize_bulb_rgb);
+                let clean_spacing = bulb_spacing_cm.and_then(lutt_protocol::sanitize_bulb_spacing_cm);
+                let applied = if let Some(rec) = self
+                    .local_applied
+                    .entry(zone.to_string())
+                    .or_default()
+                    .get_mut(&guid)
+                {
+                    if let Some(rgb) = clean_rgb {
+                        rec.bulb_rgb = Some(rgb);
+                    }
+                    if let Some(spacing) = clean_spacing {
+                        rec.bulb_spacing_cm = Some(spacing);
+                    }
+                    true
+                } else {
+                    false
+                };
+                logger::info(
+                    "DECO_SYNC",
+                    &format!(
+                        "set_bulb_meta site=replay zone={zone} guid={} bulb_spacing_cm={clean_spacing:?} bulb_rgb={clean_rgb:?} applied={applied}",
+                        guid.to_hex()
+                    ),
+                );
             }
         }
         self.is_replaying = false;
@@ -11603,6 +11984,8 @@ unsafe fn read_decoration_save_info_struct(
         particle_positions: Vec::new(),
         rendered_mesh_scale: [1.0, 1.0, 1.0],
         icicle_variant: None,
+        bulb_rgb: None,
+        bulb_spacing_cm: None,
     };
     let mut actor_ptr: *mut UObject = core::ptr::null_mut();
     let mut matched = 0usize;
@@ -12278,6 +12661,8 @@ mod tests {
             particle_positions: vec![[100.0, 200.0, 300.0], [200.0, 200.0, 260.0], [300.0, 200.0, 300.0]],
             rendered_mesh_scale: [1.0, 1.0, 1.0],
             icicle_variant: None,
+            bulb_rgb: None,
+            bulb_spacing_cm: None,
         }
     }
 
@@ -12311,6 +12696,8 @@ mod tests {
             particle_positions: Vec::new(),
             rendered_mesh_scale: [1.25, 1.25, 1.25],
             icicle_variant: is_icicle_style(style).then_some(3),
+            bulb_rgb: None,
+            bulb_spacing_cm: None,
         }
     }
 
@@ -12450,6 +12837,8 @@ mod tests {
             particle_positions: Vec::new(),
             rendered_mesh_scale: [1.0, 1.0, 1.0],
             icicle_variant: None,
+            bulb_rgb: None,
+            bulb_spacing_cm: None,
         };
         host.rpc_place_decoration(None, child, false, &mut h_out).unwrap();
         for (_, msg) in h_out.drain(..) {

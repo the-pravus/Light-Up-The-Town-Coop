@@ -202,11 +202,17 @@ pub const fn format_player_role_tag(is_host: bool, is_local: bool, is_mod: bool)
 
 static INJECTED_PAUSE_MP_WIDGETS: OnceLock<Mutex<Vec<FWeakObjectPtr>>> = OnceLock::new();
 
+static INJECTED_PAUSE_MP_PTRS: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+
 fn pause_mp_widgets_lock() -> &'static Mutex<Vec<FWeakObjectPtr>> {
     INJECTED_PAUSE_MP_WIDGETS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn record_pause_menu_multiplayer_injected(pause_weak: FWeakObjectPtr) {
+fn pause_mp_ptrs_lock() -> &'static Mutex<Vec<usize>> {
+    INJECTED_PAUSE_MP_PTRS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn record_pause_menu_multiplayer_injected(pause_ptr: usize, pause_weak: FWeakObjectPtr) {
     if pause_weak.is_explicitly_null() {
         return;
     }
@@ -218,6 +224,26 @@ fn record_pause_menu_multiplayer_injected(pause_weak: FWeakObjectPtr) {
             list.push(pause_weak);
         }
     }
+    if pause_ptr != 0 {
+        if let Ok(mut ptrs) = pause_mp_ptrs_lock().lock() {
+            if !ptrs.contains(&pause_ptr) {
+                if ptrs.len() >= 32 {
+                    ptrs.remove(0);
+                }
+                ptrs.push(pause_ptr);
+            }
+        }
+    }
+}
+
+/// Returns `true` once `"multiplayer"` has been injected into the `Widget_Pause_C` at `pause_ptr`.
+pub fn is_pause_menu_multiplayer_injected_ptr(pause_ptr: usize) -> bool {
+    if pause_ptr == 0 {
+        return false;
+    }
+    pause_mp_ptrs_lock()
+        .lock()
+        .is_ok_and(|list| list.contains(&pause_ptr))
 }
 
 /// Returns `true` once `"multiplayer"` has been injected into this `Widget_Pause_C` instance so
@@ -325,13 +351,30 @@ impl PauseCoopUiState {
             let Some(new_btn) = ue_ui::create_user_widget(g, world, btn_cls, pc) else {
                 continue;
             };
-            if ue_ui::add_child_to_panel(g, parent_panel, new_btn).is_some() {
+            if let Some(slot) = ue_ui::add_child_to_panel(g, parent_panel, new_btn) {
+                let vp_h = ue_ui::get_viewport_size(g, pc)
+                    .map(|s| s[1] as i32)
+                    .unwrap_or(1080);
+                let (applied_sz, ref_sz, slot_pad) =
+                    lutt_qol::ui_core::pause_coordinator::configure_pause_button_slot(
+                        g, ref_btn, slot, vp_h,
+                    );
+                logger::info(
+                    "COOP_UI",
+                    &format!(
+                        "pause_slot_configured btn=multiplayer vp_h={vp_h} pad_top={slot_pad} size=({:.2},rule={}) ref_size={ref_sz:?}",
+                        applied_sz.value, applied_sz.size_rule
+                    ),
+                );
                 let _ = ue_ui::set_button_label(g, new_btn, &btn_label, Some(COLOR_TEXT_ESPRESSO));
                 ue_ui::set_button_colors(g, new_btn, base_col, shadow_col);
+                lutt_qol::ui_core::pause_coordinator::compact_pause_menu_layout(
+                    g, pause_widget, parent_panel, ref_btn, vp_h,
+                );
                 let btn_weak = ue_ui::make_weak(g, new_btn);
                 registry.register(btn_weak, CoopWidgetRole::PauseMultiplayerButton);
                 registry.injected_pause_menus.push(pause_weak);
-                record_pause_menu_multiplayer_injected(pause_weak);
+                record_pause_menu_multiplayer_injected(pause_widget as usize, pause_weak);
                 injected_any = true;
                 self.injected_pause_buttons.push(InjectedPauseButton {
                     btn: btn_weak,

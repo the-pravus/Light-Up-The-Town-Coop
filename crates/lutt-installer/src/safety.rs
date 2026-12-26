@@ -1,6 +1,6 @@
-//! Pre-flight safety operations: streaming file SHA-256, legacy UE4SS mod / loader
-//! detection & non-destructive move to `_disabled_mods/`, and read-only solo-save
-//! `.zip` backup to `%LOCALAPPDATA%\LightUpTheTown\Saved\CoopMod\Backups\`.
+//! Pre-flight safety operations: streaming file SHA-256, edition marker scanning,
+//! legacy UE4SS mod / loader detection & non-destructive move to `_disabled_mods/`,
+//! and read-only solo-save `.zip` backup to `%LOCALAPPDATA%\LightUpTheTown\Saved\CoopMod\Backups\`.
 
 use std::env;
 use std::fs::{self, File};
@@ -11,6 +11,9 @@ use crate::sha256::{to_hex_lower, Sha256};
 use crate::win32;
 use crate::zip_writer::{dos_time_date, ZipStoreWriter};
 
+pub const EDITION_MARKER_PREFIX: &[u8] = b"LUTT_MOD_EDITION=";
+pub const COOP_EDITION: &str = "coop";
+
 const LEGACY_REL_PATHS: &[&str] = &[
     r"LightUpTheTown\Binaries\Win64\dwmapi.dll",
     r"LightUpTheTown\Binaries\Win64\xinput1_3.dll",
@@ -18,6 +21,33 @@ const LEGACY_REL_PATHS: &[&str] = &[
     r"LightUpTheTown\Binaries\Win64\Mods",
     r"ue4ss",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExistingDllKind {
+    None,
+    Coop { version: String },
+    OtherEdition { edition: String, version: String },
+    ThirdParty,
+}
+
+impl ExistingDllKind {
+    pub fn as_json_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Coop { .. } => "coop",
+            Self::OtherEdition { .. } => "other_edition",
+            Self::ThirdParty => "third_party",
+        }
+    }
+
+    pub fn edition_label(&self) -> Option<String> {
+        match self {
+            Self::Coop { version } => Some(format!("{COOP_EDITION}:{version}")),
+            Self::OtherEdition { edition, version } => Some(format!("{edition}:{version}")),
+            Self::None | Self::ThirdParty => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyModItem {
@@ -37,6 +67,61 @@ pub struct SaveBackupReport {
     pub zip_path: PathBuf,
     pub file_count: usize,
     pub total_bytes: u64,
+}
+
+/// Inspect raw DLL bytes for the embedded `LUTT_MOD_EDITION=<edition>:<ver>` marker.
+pub fn detect_dll_edition_bytes(bytes: &[u8]) -> ExistingDllKind {
+    let mut start = 0usize;
+    while start + EDITION_MARKER_PREFIX.len() <= bytes.len() {
+        let Some(rel) = bytes[start..]
+            .windows(EDITION_MARKER_PREFIX.len())
+            .position(|w| w == EDITION_MARKER_PREFIX)
+        else {
+            break;
+        };
+        let val_start = start + rel + EDITION_MARKER_PREFIX.len();
+        let mut val_end = val_start;
+        while val_end < bytes.len() && val_end - val_start < 96 {
+            let b = bytes[val_end];
+            if b == 0 || b == b'\n' || b == b'\r' || b == b' ' {
+                break;
+            }
+            if !b.is_ascii_graphic() {
+                val_end = val_start;
+                break;
+            }
+            val_end += 1;
+        }
+        if val_end > val_start {
+            let raw = String::from_utf8_lossy(&bytes[val_start..val_end]);
+            let (edition, version) = match raw.split_once(':') {
+                Some((ed, ver)) if !ed.is_empty() && !ver.is_empty() => (ed.trim(), ver.trim()),
+                _ => (raw.trim(), "unknown"),
+            };
+            if edition.eq_ignore_ascii_case(COOP_EDITION) {
+                return ExistingDllKind::Coop {
+                    version: version.to_string(),
+                };
+            }
+            if !edition.is_empty() {
+                return ExistingDllKind::OtherEdition {
+                    edition: edition.to_string(),
+                    version: version.to_string(),
+                };
+            }
+        }
+        start = val_start + 1;
+    }
+    ExistingDllKind::ThirdParty
+}
+
+/// Read an existing `winhttp.dll` (if present) and classify its edition marker.
+pub fn detect_dll_edition_file(path: &Path) -> io::Result<ExistingDllKind> {
+    if !path.is_file() {
+        return Ok(ExistingDllKind::None);
+    }
+    let bytes = fs::read(path)?;
+    Ok(detect_dll_edition_bytes(&bytes))
 }
 
 /// Compute streaming lowercase SHA-256 hex digest of a file (64 KiB chunks).

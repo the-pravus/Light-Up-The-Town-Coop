@@ -271,8 +271,57 @@ pub enum CheatAction {
     SetFreeShopping { enabled: bool },
     SetUnlimitedLights { enabled: bool },
     SetMoveSpeedMultiplier { scale_pct: u16 },
+    SetJumpBoostPct(u16),
     SummonAllToSender,
     SetTimeOfDay(TimeOfDayPreset),
+}
+
+impl From<lutt_qol_schema::config::FlightMode> for FlightMode {
+    fn from(m: lutt_qol_schema::config::FlightMode) -> Self {
+        match m {
+            lutt_qol_schema::config::FlightMode::Off => Self::Off,
+            lutt_qol_schema::config::FlightMode::Gold => Self::Gold,
+            lutt_qol_schema::config::FlightMode::Silver => Self::Silver,
+            lutt_qol_schema::config::FlightMode::Rgb => Self::Rgb,
+            lutt_qol_schema::config::FlightMode::Plain => Self::Plain,
+        }
+    }
+}
+
+impl From<FlightMode> for lutt_qol_schema::config::FlightMode {
+    fn from(m: FlightMode) -> Self {
+        match m {
+            FlightMode::Off => Self::Off,
+            FlightMode::Gold => Self::Gold,
+            FlightMode::Silver => Self::Silver,
+            FlightMode::Rgb => Self::Rgb,
+            FlightMode::Plain => Self::Plain,
+        }
+    }
+}
+
+impl From<lutt_qol_schema::config::TimeOfDayPreset> for TimeOfDayPreset {
+    fn from(p: lutt_qol_schema::config::TimeOfDayPreset) -> Self {
+        match p {
+            lutt_qol_schema::config::TimeOfDayPreset::Auto => Self::Auto,
+            lutt_qol_schema::config::TimeOfDayPreset::Day => Self::Day,
+            lutt_qol_schema::config::TimeOfDayPreset::Evening => Self::Evening,
+            lutt_qol_schema::config::TimeOfDayPreset::Night => Self::Night,
+            lutt_qol_schema::config::TimeOfDayPreset::Snowy => Self::Snowy,
+        }
+    }
+}
+
+impl From<TimeOfDayPreset> for lutt_qol_schema::config::TimeOfDayPreset {
+    fn from(p: TimeOfDayPreset) -> Self {
+        match p {
+            TimeOfDayPreset::Auto => Self::Auto,
+            TimeOfDayPreset::Day => Self::Day,
+            TimeOfDayPreset::Evening => Self::Evening,
+            TimeOfDayPreset::Night => Self::Night,
+            TimeOfDayPreset::Snowy => Self::Snowy,
+        }
+    }
 }
 
 /// Peer summary synced in `Welcome` and `PeerJoined`.
@@ -425,6 +474,10 @@ pub struct DecorationRecord {
     pub particle_positions: Vec<[f64; 3]>,
     pub rendered_mesh_scale: [f32; 3],
     pub icicle_variant: Option<u8>,
+    #[serde(default)]
+    pub bulb_rgb: Option<[f32; 3]>,
+    #[serde(default)]
+    pub bulb_spacing_cm: Option<f32>,
 }
 
 /// Decoration mutation operation applied through `ZoneDecDag`.
@@ -434,6 +487,7 @@ pub enum DecEditOp {
     Delete { cascade_children: bool },
     RefineCurve { particle_positions: Vec<[f64; 3]> },
     ApplyAdjustment { kind: UserAdjustmentType, data: AdjustmentRawData },
+    SetBulbMeta { bulb_rgb: Option<[f32; 3]>, bulb_spacing_cm: Option<f32> },
 }
 
 /// Shop unlock category.

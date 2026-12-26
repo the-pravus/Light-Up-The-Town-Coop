@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Wire protocol version enforced on handshake and Steam lobby filter (`lutt_proto`).
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Default Steam AppID for *Light Up The Town*.
 pub const STEAM_APP_ID: u32 = 3419910;
@@ -32,6 +32,49 @@ pub const MIN_MOVE_SPEED_PCT: u16 = 100;
 
 /// Maximum synced co-op walk-speed multiplier percentage (`2.0x`).
 pub const MAX_MOVE_SPEED_PCT: u16 = 200;
+
+/// Minimum synced co-op jump-boost multiplier percentage (`1.0x`).
+pub const MIN_JUMP_BOOST_PCT: u16 = 100;
+
+/// Maximum synced co-op jump-boost multiplier percentage (`1.5x`).
+pub const MAX_JUMP_BOOST_PCT: u16 = 150;
+
+/// Minimum allowed bulb spacing in centimeters for `DecEditOp::SetBulbMeta`.
+pub const MIN_BULB_SPACING_CM: f32 = 5.0;
+
+/// Clamps a synced jump-boost percentage to `MIN_JUMP_BOOST_PCT..=MAX_JUMP_BOOST_PCT`.
+#[inline]
+pub const fn clamp_jump_boost_pct(pct: u16) -> u16 {
+    if pct < MIN_JUMP_BOOST_PCT {
+        MIN_JUMP_BOOST_PCT
+    } else if pct > MAX_JUMP_BOOST_PCT {
+        MAX_JUMP_BOOST_PCT
+    } else {
+        pct
+    }
+}
+
+/// Validates and clamps custom bulb RGB channels to `0.0..=1.0`.
+#[inline]
+pub fn sanitize_bulb_rgb(rgb: [f32; 3]) -> Option<[f32; 3]> {
+    if !rgb.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some([
+        rgb[0].clamp(0.0, 1.0),
+        rgb[1].clamp(0.0, 1.0),
+        rgb[2].clamp(0.0, 1.0),
+    ])
+}
+
+/// Validates and clamps custom bulb spacing to `>= MIN_BULB_SPACING_CM`.
+#[inline]
+pub fn sanitize_bulb_spacing_cm(spacing_cm: f32) -> Option<f32> {
+    if !spacing_cm.is_finite() {
+        return None;
+    }
+    Some(spacing_cm.max(MIN_BULB_SPACING_CM))
+}
 
 /// Clamps a sandbox coin-grant request to `0..=MAX_CHEAT_GRANT_COINS`.
 #[inline]

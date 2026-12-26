@@ -108,6 +108,11 @@ pub struct EngineGlobals {
     pub enhanced_input_exec_request_rebuild_control_mappings: usize,
     pub input_mapping_context_exec_unmap_key: usize,
     pub kismet_exec_import_buffer_as_texture2d: usize,
+    // Optional ConsoleManager symbols (0 if absent; never blocks core boot)
+    pub iconsole_manager_setup_singleton: usize,
+    pub iconsole_manager_singleton: usize,
+    pub fconsole_manager_find_cvar: usize,
+    pub fconsole_manager_process_input: usize,
 }
 
 impl EngineGlobals {
@@ -151,6 +156,10 @@ impl EngineGlobals {
             SymbolSlot::EnhancedInputExecRequestRebuildControlMappings => self.enhanced_input_exec_request_rebuild_control_mappings = va,
             SymbolSlot::InputMappingContextExecUnmapKey => self.input_mapping_context_exec_unmap_key = va,
             SymbolSlot::KismetExecImportBufferAsTexture2D => self.kismet_exec_import_buffer_as_texture2d = va,
+            SymbolSlot::IConsoleManagerSetupSingleton => self.iconsole_manager_setup_singleton = va,
+            SymbolSlot::IConsoleManagerSingleton => self.iconsole_manager_singleton = va,
+            SymbolSlot::FConsoleManagerFindCvar => self.fconsole_manager_find_cvar = va,
+            SymbolSlot::FConsoleManagerProcessInput => self.fconsole_manager_process_input = va,
         }
     }
 }

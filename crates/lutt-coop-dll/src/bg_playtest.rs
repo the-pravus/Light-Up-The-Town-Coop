@@ -13,8 +13,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use crate::win32::{
-    GetCurrentProcess, GetForegroundWindow, SetProcessInformation, SetThreadExecutionState,
-    ES_CONTINUOUS, ES_SYSTEM_REQUIRED, PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
+    GetCurrentProcess, GetForegroundWindow, SetThreadExecutionState, ES_CONTINUOUS,
+    ES_SYSTEM_REQUIRED, PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
 };
@@ -107,14 +107,12 @@ pub fn apply_unfocused_keepalive() -> (bool, bool) {
             | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
         StateMask: 0,
     };
-    let pt_ok = unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
-            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
-            core::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        ) != 0
-    };
+    let pt_ok = lutt_qol::runtime::win32::set_process_information_dynamic(
+        unsafe { GetCurrentProcess() }.cast(),
+        PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
+        (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+        core::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+    );
 
     let prev = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
     let exec_ok = prev != 0;

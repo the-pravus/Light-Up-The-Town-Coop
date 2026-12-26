@@ -2,11 +2,12 @@
 //! `--version`, `--help`). Never creates windows, message boxes, or steals focus.
 
 use std::ffi::OsString;
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use crate::installer::{
-    self, InstallRequest, InstallStatus, LiveProcessProbe, ModInstallState, ProcessProbe,
-    EMBEDDED_DLL_IS_REAL, EMBEDDED_DLL_SHA256, EMBEDDED_WINHTTP_DLL, MOD_VERSION,
+    self, InstallRequest, InstallStatus, InstallerError, LiveProcessProbe, ModInstallState,
+    ProcessProbe, EMBEDDED_DLL_IS_REAL, EMBEDDED_DLL_SHA256, EMBEDDED_WINHTTP_DLL, MOD_VERSION,
 };
 use crate::safety;
 use crate::steam::{self, EXPECTED_STOCK_EXE_SHA256};
@@ -16,9 +17,11 @@ pub enum Command {
     Status {
         path: Option<PathBuf>,
         json: bool,
+        verify_only: bool,
     },
     Install {
         path: Option<PathBuf>,
+        dll_path: Option<PathBuf>,
         silent: bool,
         disable_legacy: bool,
         save_dir: Option<PathBuf>,
@@ -44,6 +47,7 @@ where
 
     let mut action: Option<&'static str> = None;
     let mut path: Option<PathBuf> = None;
+    let mut dll_path: Option<PathBuf> = None;
     let mut save_dir: Option<PathBuf> = None;
     let mut backup_dir: Option<PathBuf> = None;
     let mut json = false;
@@ -86,13 +90,15 @@ where
             "--help" | "-h" => return Ok(Command::Help),
             "--version" | "-V" => return Ok(Command::Version),
             "--status" => set_action("status")?,
+            "--verify" => set_action("verify")?,
             "--install" => set_action("install")?,
             "--uninstall" => set_action("uninstall")?,
             "--json" => json = true,
-            "--silent" => silent = true,
+            "--silent" | "--quiet" => silent = true,
             "--disable-legacy" => disable_legacy = true,
             "--force" => force = true,
-            "--path" => path = Some(PathBuf::from(take_val("--path")?)),
+            "--path" | "--game-dir" => path = Some(PathBuf::from(take_val(flag)?)),
+            "--dll" => dll_path = Some(PathBuf::from(take_val("--dll")?)),
             "--save-dir" => save_dir = Some(PathBuf::from(take_val("--save-dir")?)),
             "--backup-dir" => backup_dir = Some(PathBuf::from(take_val("--backup-dir")?)),
             other => return Err(format!("unknown argument: {other}")),
@@ -101,9 +107,11 @@ where
     }
 
     match action {
-        Some("status") => Ok(Command::Status { path, json }),
+        Some("status") => Ok(Command::Status { path, json, verify_only: false }),
+        Some("verify") => Ok(Command::Status { path, json, verify_only: true }),
         Some("install") => Ok(Command::Install {
             path,
+            dll_path,
             silent,
             disable_legacy,
             save_dir,
@@ -111,32 +119,34 @@ where
             force,
         }),
         Some("uninstall") => Ok(Command::Uninstall { path, silent }),
-        _ => Err("expected one of --status, --install, --uninstall, --version, or --help".into()),
+        _ => Err("expected one of --status, --verify, --install, --uninstall, --version, or --help".into()),
     }
 }
 
 pub fn help_text() -> String {
     format!(
-        "LUTT-Coop-Setup v{MOD_VERSION} — Light Up The Town Co-op Mod Installer\n\
+        "LUTT-Coop-Setup v{MOD_VERSION} - Light Up The Town Co-op Mod Installer\n\
          \n\
          USAGE:\n\
-           LUTT-Coop-Setup.exe                           Launch cozy Win32 GUI\n\
+           LUTT-Coop-Setup.exe                           Launch Win32 GUI\n\
            LUTT-Coop-Setup.exe --status [OPTIONS]\n\
+           LUTT-Coop-Setup.exe --verify [OPTIONS]\n\
            LUTT-Coop-Setup.exe --install [OPTIONS]\n\
            LUTT-Coop-Setup.exe --uninstall [OPTIONS]\n\
            LUTT-Coop-Setup.exe --version | --help\n\
          \n\
          OPTIONS:\n\
-           --path <DIR>         Override Steam auto-discovery with game directory\n\
-           --json               Output machine-readable JSON (with --status)\n\
-           --silent             Suppress informational stdout messages\n\
+           --path <DIR>         Game install directory (alias: --game-dir)\n\
+           --dll <FILE>         Use an external winhttp.dll instead of the embedded DLL\n\
+           --json               Output machine-readable JSON (with --status or --verify)\n\
+           --silent             Suppress prompts and informational stdout (alias: --quiet)\n\
            --disable-legacy     Safely move legacy UE4SS mod / loader files to _disabled_mods/\n\
            --save-dir <DIR>     Override solo save directory for automatic .zip backup\n\
            --backup-dir <DIR>   Override solo save backup output directory\n\
-           --force              Allow installing onto an untested game EXE version\n\
+           --force              Allow untested game EXE and replace other LUTT editions\n\
          \n\
          EXIT CODES:\n\
-           0 = Success | 1 = Error | 2 = Bad args | 3 = Game running | 4 = Untested EXE\n"
+           0 = Success | 1 = Error | 2 = Bad args | 3 = Game running | 4 = Untested EXE | 5 = Other edition\n"
     )
 }
 
@@ -155,6 +165,19 @@ where
     execute_command(cmd, &probe)
 }
 
+fn prompt_replace_edition(label: &str) -> bool {
+    eprint!(
+        "Found existing LUTT edition '{label}' in winhttp.dll.\n\
+         Back it up to winhttp.dll.prev_edition.bak and replace with LUTT-Coop? [y/N]: "
+    );
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
 pub fn execute_command(cmd: Command, probe: &dyn ProcessProbe) -> i32 {
     match cmd {
         Command::Help => {
@@ -170,7 +193,7 @@ pub fn execute_command(cmd: Command, probe: &dyn ProcessProbe) -> i32 {
             );
             0
         }
-        Command::Status { path, json } => {
+        Command::Status { path, json, verify_only } => {
             let save_dir = safety::default_save_dir();
             let backup_dir = safety::default_backup_dir();
             match installer::inspect_status(path.as_deref(), save_dir, backup_dir, probe) {
@@ -179,6 +202,9 @@ pub fn execute_command(cmd: Command, probe: &dyn ProcessProbe) -> i32 {
                         println!("{}", format_status_json(&status));
                     } else {
                         print!("{}", format_status_human(&status));
+                    }
+                    if verify_only && (status.discovery.is_none() || !status.game_exe_verified) {
+                        return if status.discovery.is_none() { 1 } else { 4 };
                     }
                     0
                 }
@@ -198,6 +224,7 @@ pub fn execute_command(cmd: Command, probe: &dyn ProcessProbe) -> i32 {
         }
         Command::Install {
             path,
+            dll_path,
             silent,
             disable_legacy,
             save_dir,
@@ -211,14 +238,43 @@ pub fn execute_command(cmd: Command, probe: &dyn ProcessProbe) -> i32 {
                     return 1;
                 }
             };
-            let req = InstallRequest {
+            let ext_payload = match dll_path.as_deref() {
+                Some(p) => match installer::load_external_dll(p) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return e.exit_code();
+                    }
+                },
+                None => None,
+            };
+            let mut req = InstallRequest {
                 game_dir,
                 save_dir: save_dir.unwrap_or_else(safety::default_save_dir),
                 backup_dir: backup_dir.unwrap_or_else(safety::default_backup_dir),
                 disable_legacy,
                 force_unknown_exe: force,
+                force_replace_edition: force,
             };
-            match installer::install_mod(&req, probe) {
+            let run_once = |r: &InstallRequest| match &ext_payload {
+                Some((bytes, sha, is_real)) => {
+                    installer::install_mod_with_payload(r, probe, bytes, sha, *is_real)
+                }
+                None => installer::install_mod(r, probe),
+            };
+            let result = match run_once(&req) {
+                Err(InstallerError::OtherEditionPresent { ref label }) if !silent && !force => {
+                    if prompt_replace_edition(label) {
+                        req.force_replace_edition = true;
+                        run_once(&req)
+                    } else {
+                        eprintln!("Install cancelled.");
+                        return 5;
+                    }
+                }
+                other => other,
+            };
+            match result {
                 Ok(res) => {
                     if !silent {
                         println!("Installed LUTT-Coop v{MOD_VERSION} -> {}", res.dll_path.display());
@@ -228,6 +284,12 @@ pub fn execute_command(cmd: Command, probe: &dyn ProcessProbe) -> i32 {
                                 "  warning             : Untested game EXE ({}) installed with --force",
                                 res.exe_sha256
                             );
+                        }
+                        if let Some(lbl) = res.replaced_kind.edition_label() {
+                            println!("  previous edition    : {lbl}");
+                        }
+                        if let Some(bak) = res.dll_backup_path {
+                            println!("  previous DLL backup : {}", bak.display());
                         }
                         if let Some(b) = res.save_backup {
                             println!(
@@ -264,7 +326,13 @@ pub fn execute_command(cmd: Command, probe: &dyn ProcessProbe) -> i32 {
             match installer::uninstall_mod(&game_dir, probe) {
                 Ok(res) => {
                     if !silent {
-                        if res.removed {
+                        if let Some(bak) = res.restored_from {
+                            println!(
+                                "Removed LUTT-Coop and restored {} -> {}",
+                                bak.display(),
+                                res.dll_path.display()
+                            );
+                        } else if res.removed {
                             println!("Uninstalled LUTT-Coop (removed {})", res.dll_path.display());
                             println!("  Solo saves and co-op saves were left intact.");
                         } else {
@@ -303,9 +371,10 @@ pub fn format_status_human(s: &InstallStatus) -> String {
         ModInstallState::GameNotFound => "Game Not Found".to_string(),
         ModInstallState::NotInstalled => format!("Not Installed (Bundled: v{MOD_VERSION})"),
         ModInstallState::InstalledCurrent { .. } => format!("Installed (v{MOD_VERSION} Up to Date)"),
-        ModInstallState::UpdateAvailable { .. } => {
-            format!("Update Available (differs from bundled v{MOD_VERSION})")
-        }
+        ModInstallState::UpdateAvailable { edition, .. } => match edition.edition_label() {
+            Some(lbl) => format!("Different DLL Installed ({lbl})"),
+            None => format!("Update Available (differs from bundled v{MOD_VERSION})"),
+        },
     };
     out.push_str(&format!("  Mod Status   : {mod_status_str}\n"));
     if let Some(h) = &s.game_exe_sha256 {
@@ -331,12 +400,13 @@ pub fn format_status_human(s: &InstallStatus) -> String {
 
 pub fn format_status_json(s: &InstallStatus) -> String {
     let installed_sha = match &s.mod_state {
-        ModInstallState::InstalledCurrent { sha256 } => json_opt_str(Some(sha256.as_str())),
-        ModInstallState::UpdateAvailable { installed_sha256 } => {
+        ModInstallState::InstalledCurrent { sha256, .. } => json_opt_str(Some(sha256.as_str())),
+        ModInstallState::UpdateAvailable { installed_sha256, .. } => {
             json_opt_str(Some(installed_sha256.as_str()))
         }
         _ => "null".to_string(),
     };
+    let installed_ed = s.mod_state.existing_edition();
     let game_path = s.discovery.as_ref().map(|d| d.game_dir.to_string_lossy().into_owned());
     let exe_path = s.discovery.as_ref().map(|d| d.exe_path.to_string_lossy().into_owned());
     let roots_json: Vec<String> = s
@@ -364,6 +434,8 @@ pub fn format_status_json(s: &InstallStatus) -> String {
         \"expected_game_exe_sha256\":{},\
         \"mod_status\":{},\
         \"installed_dll_sha256\":{},\
+        \"installed_dll_kind\":{},\
+        \"installed_dll_edition\":{},\
         \"legacy_mods_detected\":[{}],\
         \"save_dir\":{},\
         \"backup_dir\":{}\
@@ -382,6 +454,8 @@ pub fn format_status_json(s: &InstallStatus) -> String {
         json_str(EXPECTED_STOCK_EXE_SHA256),
         json_str(s.mod_state.as_json_str()),
         installed_sha,
+        json_str(installed_ed.as_json_str()),
+        json_opt_str(installed_ed.edition_label().as_deref()),
         legacy_json.join(","),
         json_str(&s.save_dir.to_string_lossy()),
         json_str(&s.backup_dir.to_string_lossy()),

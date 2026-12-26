@@ -43,6 +43,10 @@ pub enum SymbolSlot {
     EnhancedInputExecRequestRebuildControlMappings,
     InputMappingContextExecUnmapKey,
     KismetExecImportBufferAsTexture2D,
+    IConsoleManagerSetupSingleton,
+    IConsoleManagerSingleton,
+    FConsoleManagerFindCvar,
+    FConsoleManagerProcessInput,
 }
 
 /// How to translate an AOB match offset in `.text` into the target symbol RVA.
@@ -68,7 +72,7 @@ pub struct AobSpec {
     pub pattern: &'static str,
 }
 
-/// All 38 unique AOB signatures for UE 5.4.4 engine globals, functions, input, and CommonUI.
+/// All 42 unique AOB specifications for UE 5.4.4 engine globals, functions, input, CommonUI, and ConsoleManager.
 pub const VERIFIED_AOBS: &[AobSpec] = &[
     // --- Global data pointers ---
     AobSpec {
@@ -338,5 +342,34 @@ pub const VERIFIED_AOBS: &[AobSpec] = &[
         expected_rva: 0x0376_dfa0,
         mode: ResolveMode::Direct(0),
         pattern: "48 89 5C 24 08 48 89 74 24 18 57 48 83 EC 30 33 FF 49 8B F0 48 89 7C 24 48 48 8B DA E8 ?? ?? ?? ?? 48 8B CB 48 39 7B 20 74 10 48 8B 53 18 4C 8D 44 24 48 E8 ?? ?? ?? ?? EB 1C 4C 8B 83 88 00 00 00 48 8D 54 24 48 49 8B 40 18 48 89 83 88 00 00 00 E8 ?? ?? ?? ?? 48 8B CB 48 89 7C 24 20 48 89 7C 24 28",
+    },
+    // --- ConsoleManager (optional; misses fail closed without blocking core boot) ---
+    AobSpec {
+        slot: SymbolSlot::IConsoleManagerSetupSingleton,
+        name: "IConsoleManager::SetupSingleton",
+        expected_rva: 0x00fa_0040,
+        mode: ResolveMode::Direct(0),
+        pattern: "48 83 EC 28 48 83 3D ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 48 89 7C 24 20 B9 A0 01 00 00",
+    },
+    AobSpec {
+        slot: SymbolSlot::IConsoleManagerSingleton,
+        name: "IConsoleManager::Singleton",
+        expected_rva: 0x0839_e2f8,
+        mode: ResolveMode::RipRelative { rip_off: 0x4, disp_off: 0x7, insn_len: 8 },
+        pattern: "48 83 EC 28 48 83 3D ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 48 89 7C 24 20 B9 A0 01 00 00",
+    },
+    AobSpec {
+        slot: SymbolSlot::FConsoleManagerFindCvar,
+        name: "FConsoleManager::FindConsoleVariable",
+        expected_rva: 0x00f8_c440,
+        mode: ResolveMode::Direct(0),
+        pattern: "40 53 48 83 EC 20 48 8B 01 FF 90 C0 00 00 00 48 8B D8 48 85 C0 74 1F 48 8B 10",
+    },
+    AobSpec {
+        slot: SymbolSlot::FConsoleManagerProcessInput,
+        name: "FConsoleManager::ProcessUserConsoleInput",
+        expected_rva: 0x00f9_6470,
+        mode: ResolveMode::Direct(0),
+        pattern: "4C 89 4C 24 20 48 89 54 24 10 55 41 54 41 57 48 8D 6C 24 B9 48 81 EC C0 00 00 00",
     },
 ];

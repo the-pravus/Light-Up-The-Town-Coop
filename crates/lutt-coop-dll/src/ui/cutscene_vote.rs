@@ -1167,14 +1167,14 @@ impl CutsceneVoteController {
                                     slate_visibility::HIT_TEST_INVISIBLE,
                                 );
 
-                                // Cozy Night-Sky pill anchored Bottom-Right (`(1.0, 1.0)-(1.0, 1.0)`,
-                                // alignment `(1.0, 1.0)`, pos `(-44, -146)`, size `500x82`),
-                                // pixel-identical on 16:9 (`1376, 852`) and zero-clipping on
-                                // 16:10 / 21:9 / 32:9 above native `UI_SkipCutsceneOverlay_C`.
+                                // Cozy Night-Sky pill anchored Top-Right (`(1.0, 0.0)-(1.0, 0.0)`,
+                                // alignment `(1.0, 0.0)`, pos `(-44, 44)`, size `500x82`),
+                                // keeping it clear of wide bottom cutscene subtitles and native
+                                // bottom-right `UI_SkipCutsceneOverlay_C` across 16:9 / 16:10 / 21:9 / 32:9.
                                 const PILL_W: f64 = 500.0;
                                 const PILL_H: f64 = 82.0;
                                 const PILL_RIGHT_MARGIN: f64 = 44.0;
-                                const PILL_BOTTOM_MARGIN: f64 = 146.0;
+                                const PILL_TOP_MARGIN: f64 = 44.0;
                                 let pill_parent = ue_ui::construct_widget_in_tree(
                                     g,
                                     wt,
@@ -1191,7 +1191,7 @@ impl CutsceneVoteController {
                                         canvas,
                                         panel,
                                         -PILL_RIGHT_MARGIN,
-                                        -PILL_BOTTOM_MARGIN,
+                                        PILL_TOP_MARGIN,
                                         PILL_W,
                                         PILL_H,
                                     )?;
@@ -1199,22 +1199,22 @@ impl CutsceneVoteController {
                                         g,
                                         pslot,
                                         1.0,
+                                        0.0,
                                         1.0,
-                                        1.0,
-                                        1.0,
+                                        0.0,
                                         -PILL_RIGHT_MARGIN as f32,
-                                        -PILL_BOTTOM_MARGIN as f32,
+                                        PILL_TOP_MARGIN as f32,
                                         PILL_W as f32,
                                         PILL_H as f32,
                                     );
-                                    let _ = ue_ui::set_canvas_slot_alignment(g, pslot, 1.0, 1.0);
+                                    let _ = ue_ui::set_canvas_slot_alignment(g, pslot, 1.0, 0.0);
                                     Some(panel)
                                 })
                                 .unwrap_or(canvas);
                                 let (ox, oy) = if pill_parent != canvas {
                                     (0.0, 0.0)
                                 } else {
-                                    (1376.0, 852.0)
+                                    (1376.0, 44.0)
                                 };
 
                                 if let Some(bg) =
@@ -1705,26 +1705,25 @@ mod tests {
     }
 
     #[test]
-    fn vote_pill_bottom_right_anchor_fits_16_9_16_10_21_9_and_32_9() {
-        let compute_rect = |logical_w: f64, logical_h: f64| {
+    fn vote_pill_top_right_anchor_fits_16_9_16_10_21_9_and_32_9() {
+        let compute_rect = |logical_w: f64, _logical_h: f64| {
             let w = 500.0_f64;
             let h = 82.0_f64;
             let x = logical_w - 44.0 - w;
-            let y = logical_h - 146.0 - h;
+            let y = 44.0_f64;
             (x, y, w, h)
         };
-        // 16:9 baseline matches legacy pixel-exact coordinates (1376, 852, 500, 82)
-        assert_eq!(compute_rect(1920.0, 1080.0), (1376.0, 852.0, 500.0, 82.0));
-        // 16:10 (1728x1080 logical): 0px right clipping (previously clipped 148px!)
+        assert_eq!(compute_rect(1920.0, 1080.0), (1376.0, 44.0, 500.0, 82.0));
+        // 16:10 (1728x1080 logical): 0px right clipping and strictly clear of bottom subtitles.
         let (x1610, y1610, w, h) = compute_rect(1728.0, 1080.0);
-        assert_eq!((x1610, y1610), (1184.0, 852.0));
+        assert_eq!((x1610, y1610), (1184.0, 44.0));
         assert!(x1610 > 0.0 && x1610 + w == 1684.0 && 1728.0 - (x1610 + w) == 44.0);
-        assert!(y1610 + h == 934.0);
-        // 21:9 (2580x1080) & 32:9 (3840x1080): stays locked 44px from right edge
+        assert!(y1610 + h == 126.0);
+        // 21:9 (2580x1080) & 32:9 (3840x1080): stays locked 44px from top-right edge.
         for lw in [2580.0_f64, 3840.0] {
-            let (x, y, pw, ph) = compute_rect(lw, 1080.0);
-            assert!((lw - (x + pw) - 44.0).abs() < 1e-6);
-            assert!((1080.0 - (y + ph) - 146.0).abs() < 1e-6);
+            let (x, y, _pw, ph) = compute_rect(lw, 1080.0);
+            assert!((lw - (x + w) - 44.0).abs() < 1e-6);
+            assert!((y - 44.0).abs() < 1e-6 && y + ph < 200.0);
         }
     }
 }

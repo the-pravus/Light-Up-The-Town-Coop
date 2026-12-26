@@ -1,7 +1,7 @@
 //! Isolated `controls.toml` persistence, action category catalog, and
 //! bidirectional `ControlsConfig` <-> `InputConflictSolver` conversion.
 //!
-//! Writes ONLY to `<coop_mod_dir>/controls.toml` via temp-file + atomic rename;
+//! Writes ONLY to `<data_dir>/controls.toml` via temp-file + atomic rename;
 //! NEVER touches LUTT's stock `user_0.sav` or `GameUserSettings.ini`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -11,11 +11,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use lutt_assets::ActionCategory;
-use lutt_protocol::config::ControlsConfig;
-use lutt_protocol::input_conflict::{ActionSlot, DeviceSlot, ImcContext, InputConflictSolver};
+use lutt_qol_schema::config::ControlsConfig;
+use lutt_qol_schema::input_conflict::{ActionSlot, DeviceSlot, ImcContext, InputConflictSolver};
 
-use crate::logger;
-use crate::win32::GetCurrentProcessId;
+use crate::runtime::logger;
+use crate::runtime::win32::GetCurrentProcessId;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -109,9 +109,9 @@ pub const ACTION_CATALOG: &[ActionCatalogEntry] = &[
     ActionCatalogEntry { category: ActionCategory::MenusUi, display_name: "Menu Tab Right", imc: ImcContext::UserInterface, action: "IA_UI_TabRight", slot_id: "gamepad", device: DeviceSlot::Gamepad, stock_key: Some("Gamepad_RightShoulder") },
 ];
 
-/// Return the isolated controls TOML path (`<coop_mod_dir>/controls.toml`).
-pub fn controls_toml_path(coop_mod_dir: &Path) -> PathBuf {
-    coop_mod_dir.join("controls.toml")
+/// Return the isolated controls TOML path (`<data_dir>/controls.toml`).
+pub fn controls_toml_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("controls.toml")
 }
 
 /// Map a serialized IMC name back to `ImcContext`.
@@ -322,7 +322,7 @@ pub fn effective_ui_confirm_cancel_gamepad(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lutt_protocol::config::{PromptPlatform, SprintMode};
+    use lutt_qol_schema::config::{PromptPlatform, SprintMode};
 
     fn unique_test_dir(tag: &str) -> PathBuf {
         let pid = unsafe { GetCurrentProcessId() };
